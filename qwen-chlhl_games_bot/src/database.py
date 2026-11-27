@@ -1,8 +1,18 @@
+import os
+import sqlite3
+from datetime import datetime, timezone
+
 import aiosqlite
 
-DB_NAME = 'chlhl_bot.db'
+DB_NAME = os.path.join('data', 'chlhl_bot.db')
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
 
 async def init_db():
+    os.makedirs(os.path.dirname(DB_NAME) or '.', exist_ok=True)
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute('''CREATE TABLE IF NOT EXISTS divisions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -34,7 +44,35 @@ async def init_db():
             is_played BOOLEAN,
             FOREIGN KEY (division_id) REFERENCES divisions(id)
         )''')
-        await db.execute('''CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY)''')
+        await db.execute('''CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            last_name TEXT,
+            language_code TEXT,
+            is_bot INTEGER,
+            is_premium INTEGER,
+            raw_json TEXT,
+            first_seen TEXT,
+            last_seen TEXT
+        )''')
+        # Миграция старой таблицы users (в ней был только user_id)
+        for col, decl in [('username', 'TEXT'), ('first_name', 'TEXT'), ('last_name', 'TEXT'),
+                          ('language_code', 'TEXT'), ('is_bot', 'INTEGER'), ('is_premium', 'INTEGER'),
+                          ('raw_json', 'TEXT'), ('first_seen', 'TEXT'), ('last_seen', 'TEXT')]:
+            try:
+                await db.execute(f'ALTER TABLE users ADD COLUMN {col} {decl}')
+            except sqlite3.OperationalError:
+                pass  # колонка уже существует
+        await db.execute('''CREATE TABLE IF NOT EXISTS account_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            event_type TEXT,
+            target_type TEXT,
+            target_id INTEGER,
+            target_name TEXT,
+            created_at TEXT
+        )''')
         await db.execute('''CREATE TABLE IF NOT EXISTS subscriptions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER,
@@ -162,29 +200,40 @@ async def toggle_subscription(user_id, division_id=None, team_id=None):
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
-        
+
         if division_id:
+            target_type, target_id = 'division', division_id
             cursor = await db.execute("SELECT id FROM subscriptions WHERE user_id = ? AND division_id = ?", (user_id, division_id))
             row = await cursor.fetchone()
             if row:
                 await db.execute("DELETE FROM subscriptions WHERE id = ?", (row['id'],))
-                await db.commit()
-                return False
+                subscribed = False
             else:
                 await db.execute("INSERT INTO subscriptions (user_id, division_id) VALUES (?, ?)", (user_id, division_id))
-                await db.commit()
-                return True
+                subscribed = True
+            name_cur = await db.execute("SELECT name FROM divisions WHERE id = ?", (division_id,))
         elif team_id:
+            target_type, target_id = 'team', team_id
             cursor = await db.execute("SELECT id FROM subscriptions WHERE user_id = ? AND team_id = ?", (user_id, team_id))
             row = await cursor.fetchone()
             if row:
                 await db.execute("DELETE FROM subscriptions WHERE id = ?", (row['id'],))
-                await db.commit()
-                return False
+                subscribed = False
             else:
                 await db.execute("INSERT INTO subscriptions (user_id, team_id) VALUES (?, ?)", (user_id, team_id))
-                await db.commit()
-                return True
+                subscribed = True
+            name_cur = await db.execute("SELECT name FROM teams WHERE id = ?", (team_id,))
+        else:
+            return None
+
+        name_row = await name_cur.fetchone()
+        target_name = name_row['name'] if name_row else None
+        await db.execute('''
+            INSERT INTO account_events (user_id, event_type, target_type, target_id, target_name, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (user_id, 'subscribe' if subscribed else 'unsubscribe', target_type, target_id, target_name, _now()))
+        await db.commit()
+        return subscribed
 
 async def get_user_subscriptions(user_id):
     async with aiosqlite.connect(DB_NAME) as db:
@@ -197,3 +246,61 @@ async def get_user_subscriptions(user_id):
             WHERE s.user_id = ?
         ''', (user_id,))
         return await cursor.fetchall()
+
+
+async def record_user(info):
+    """Сохраняет информацию о пользователе; при первом появлении фиксирует first_connect."""
+    now = _now()
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT user_id, first_seen FROM users WHERE user_id = ?", (info['user_id'],))
+        existing = await cursor.fetchone()
+        if existing is None:
+            await db.execute('''
+                INSERT INTO users (user_id, username, first_name, last_name, language_code,
+                                   is_bot, is_premium, raw_json, first_seen, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (info['user_id'], info.get('username'), info.get('first_name'), info.get('last_name'),
+                  info.get('language_code'), info.get('is_bot'), info.get('is_premium'),
+                  info.get('raw_json'), now, now))
+            await db.execute('''
+                INSERT INTO account_events (user_id, event_type, created_at)
+                VALUES (?, 'first_connect', ?)
+            ''', (info['user_id'], now))
+        else:
+            await db.execute('''
+                UPDATE users SET username=?, first_name=?, last_name=?, language_code=?,
+                    is_bot=?, is_premium=?, raw_json=?, last_seen=?, first_seen=COALESCE(first_seen, ?)
+                WHERE user_id=?
+            ''', (info.get('username'), info.get('first_name'), info.get('last_name'), info.get('language_code'),
+                  info.get('is_bot'), info.get('is_premium'), info.get('raw_json'), now, now, info['user_id']))
+            # Legacy-пользователь без first_seen: фиксируем первое подключение
+            if existing['first_seen'] is None:
+                await db.execute('''
+                    INSERT INTO account_events (user_id, event_type, created_at)
+                    VALUES (?, 'first_connect', ?)
+                ''', (info['user_id'], now))
+        await db.commit()
+
+
+async def record_event(user_id, event_type, target_type=None, target_id=None, target_name=None):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute('''
+            INSERT INTO account_events (user_id, event_type, target_type, target_id, target_name, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (user_id, event_type, target_type, target_id, target_name, _now()))
+        await db.commit()
+
+
+async def get_account_events(user_id):
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT * FROM account_events WHERE user_id = ? ORDER BY id", (user_id,))
+        return await cursor.fetchall()
+
+
+async def get_user(user_id):
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+        return await cursor.fetchone()

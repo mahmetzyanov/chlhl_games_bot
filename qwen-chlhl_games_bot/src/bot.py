@@ -84,6 +84,30 @@ def esc(value):
     return html.escape(str(value)) if value is not None else ""
 
 
+def user_info(user):
+    return {
+        'user_id': user.id,
+        'username': user.username,
+        'first_name': user.first_name,
+        'last_name': user.last_name,
+        'language_code': user.language_code,
+        'is_bot': user.is_bot,
+        'is_premium': getattr(user, 'is_premium', None),
+        'raw_json': user.model_dump_json(exclude_none=True),
+    }
+
+
+async def account_middleware(handler, event, data):
+    """Логирует аккаунт пользователя при каждом апдейте (инфо, первое подключение, активность)."""
+    user = data.get('event_from_user')
+    if user is not None:
+        try:
+            await db.record_user(user_info(user))
+        except Exception as e:
+            logging.error(f"Ошибка record_user: {e}")
+    return await handler(event, data)
+
+
 def future_card(m):
     return (f"🏒 {esc(m['team1_name'])} - {esc(m['team2_name'])}\n"
             f"🗓 {format_date(m['date'])} ⏰ {esc(m['time'])}\n"
@@ -396,6 +420,7 @@ async def main():
     scheduler.start()
 
     dp.include_router(router)
+    dp.update.outer_middleware(account_middleware)
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 

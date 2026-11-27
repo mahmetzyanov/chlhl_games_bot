@@ -1,4 +1,7 @@
+from aiogram import types
+
 import bot
+import database as db
 
 
 def test_format_date():
@@ -35,3 +38,31 @@ def test_select_mappings_regression():
     assert bot.TEAM_SELECT['future_by_team'] == ('future_team_div', 'menu_future')
     assert bot.TEAM_SELECT['past_by_team'] == ('past_team_div', 'menu_past')
     assert bot.TEAM_SELECT['subs_team'] == ('toggle_team_div', 'menu_subs')
+
+
+async def test_account_middleware_records_user(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_NAME", str(tmp_path / "test.db"))
+    await db.init_db()
+    user = types.User(id=222, username="petr", first_name="Petr", is_bot=False, language_code="ru")
+
+    async def handler(event, data):
+        return "handled"
+
+    result = await bot.account_middleware(handler, object(), {"event_from_user": user})
+    assert result == "handled"
+    saved = await db.get_user(222)
+    assert saved['username'] == "petr"
+    assert saved['raw_json']
+    events = await db.get_account_events(222)
+    assert events[0]['event_type'] == 'first_connect'
+
+
+async def test_account_middleware_skips_without_user(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_NAME", str(tmp_path / "test.db"))
+    await db.init_db()
+
+    async def handler(event, data):
+        return "ok"
+
+    result = await bot.account_middleware(handler, object(), {})
+    assert result == "ok"
