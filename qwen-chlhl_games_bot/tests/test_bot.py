@@ -66,3 +66,48 @@ async def test_account_middleware_skips_without_user(tmp_path, monkeypatch):
 
     result = await bot.account_middleware(handler, object(), {})
     assert result == "ok"
+
+
+class FakeMessage:
+    def __init__(self):
+        self.edits = []
+
+    async def edit_text(self, text, reply_markup=None, parse_mode=None):
+        self.edits.append((text, reply_markup))
+
+    async def answer(self, *args, **kwargs):
+        pass
+
+
+class FakeCallback:
+    def __init__(self, data):
+        self.data = data
+        self.message = FakeMessage()
+
+    async def answer(self, *args, **kwargs):
+        pass
+
+
+def _callback_datas(markup):
+    return [b.callback_data for row in markup.inline_keyboard for b in row]
+
+
+def test_main_menu_kb():
+    assert _callback_datas(bot.main_menu_kb()) == ["menu_future", "menu_past", "menu_subs"]
+
+
+async def test_section_menus_have_back_to_main():
+    for handler, data in [(bot.menu_future, "menu_future"),
+                          (bot.menu_past, "menu_past"),
+                          (bot.menu_subs, "menu_subs")]:
+        c = FakeCallback(data)
+        await handler(c)
+        _, markup = c.message.edits[-1]
+        assert "menu_main" in _callback_datas(markup)
+
+
+async def test_menu_main_renders_main_menu():
+    c = FakeCallback("menu_main")
+    await bot.menu_main(c)
+    _, markup = c.message.edits[-1]
+    assert _callback_datas(markup) == ["menu_future", "menu_past", "menu_subs"]

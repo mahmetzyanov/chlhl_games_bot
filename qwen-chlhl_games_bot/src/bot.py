@@ -216,14 +216,23 @@ async def notify_new_matches(new_matches):
                         logging.error(f"Ошибка отправки {uid}: {e}")
 
 
-@router.message(Command("start"))
-async def cmd_start(message: types.Message):
+def main_menu_kb():
     kb = InlineKeyboardBuilder()
     kb.button(text="📅 Будущие игры", callback_data="menu_future")
     kb.button(text="🏁 Прошедшие игры", callback_data="menu_past")
     kb.button(text="🔔 Подписки", callback_data="menu_subs")
     kb.adjust(1)
-    await message.answer("🏒 Привет! Я бот ЧЛХЛ.\nВыберите раздел:", reply_markup=kb.as_markup())
+    return kb.as_markup()
+
+
+@router.message(Command("start"))
+async def cmd_start(message: types.Message):
+    await message.answer("🏒 Привет! Я бот ЧЛХЛ.\nВыберите раздел:", reply_markup=main_menu_kb())
+
+
+@router.callback_query(F.data == "menu_main")
+async def menu_main(c: CallbackQuery):
+    await safe_edit(c.message, "🏒 Привет! Я бот ЧЛХЛ.\nВыберите раздел:", main_menu_kb())
 
 
 @router.callback_query(F.data == "menu_future")
@@ -231,6 +240,7 @@ async def menu_future(c: CallbackQuery):
     kb = InlineKeyboardBuilder()
     kb.button(text="🏆 По дивизионам", callback_data="future_by_div")
     kb.button(text="🏒 По командам", callback_data="future_by_team")
+    kb.button(text="⬅️ Главное меню", callback_data="menu_main")
     kb.adjust(1)
     await safe_edit(c.message, "📅 Как отфильтровать будущие игры?", kb.as_markup())
 
@@ -240,6 +250,7 @@ async def menu_past(c: CallbackQuery):
     kb = InlineKeyboardBuilder()
     kb.button(text="🏆 По дивизионам", callback_data="past_by_div")
     kb.button(text="🏒 По командам", callback_data="past_by_team")
+    kb.button(text="⬅️ Главное меню", callback_data="menu_main")
     kb.adjust(1)
     await safe_edit(c.message, "🏁 Как отфильтровать прошедшие игры?", kb.as_markup())
 
@@ -250,6 +261,7 @@ async def menu_subs(c: CallbackQuery):
     kb.button(text="➕ На дивизион", callback_data="subs_div")
     kb.button(text="➕ На команду", callback_data="subs_team")
     kb.button(text="📋 Мои подписки", callback_data="subs_list")
+    kb.button(text="⬅️ Главное меню", callback_data="menu_main")
     kb.adjust(1)
     await safe_edit(c.message, "🔔 Настройка уведомлений:", kb.as_markup())
 
