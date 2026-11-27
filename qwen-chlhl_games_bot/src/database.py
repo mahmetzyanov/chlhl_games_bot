@@ -73,6 +73,12 @@ async def init_db():
             target_name TEXT,
             created_at TEXT
         )''')
+        # Один first_connect на пользователя (идемпотентно при параллельных апдейтах)
+        await db.execute('''DELETE FROM account_events WHERE event_type='first_connect' AND id NOT IN (
+            SELECT MIN(id) FROM account_events WHERE event_type='first_connect' GROUP BY user_id)''')
+        await db.execute('''CREATE UNIQUE INDEX IF NOT EXISTS uq_first_connect
+            ON account_events(user_id) WHERE event_type='first_connect'
+        ''')
         await db.execute('''CREATE TABLE IF NOT EXISTS subscriptions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER,
@@ -249,37 +255,29 @@ async def get_user_subscriptions(user_id):
 
 
 async def record_user(info):
-    """Сохраняет информацию о пользователе; при первом появлении фиксирует first_connect."""
+    """Сохраняет информацию о пользователе; при первом появлении фиксирует first_connect.
+
+    Атомарный upsert + INSERT OR IGNORE события — безопасно при параллельных апдейтах
+    от одного пользователя (без гонки SELECT-then-INSERT).
+    """
     now = _now()
     async with aiosqlite.connect(DB_NAME) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT user_id, first_seen FROM users WHERE user_id = ?", (info['user_id'],))
-        existing = await cursor.fetchone()
-        if existing is None:
-            await db.execute('''
-                INSERT INTO users (user_id, username, first_name, last_name, language_code,
-                                   is_bot, is_premium, raw_json, first_seen, last_seen)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (info['user_id'], info.get('username'), info.get('first_name'), info.get('last_name'),
-                  info.get('language_code'), info.get('is_bot'), info.get('is_premium'),
-                  info.get('raw_json'), now, now))
-            await db.execute('''
-                INSERT INTO account_events (user_id, event_type, created_at)
-                VALUES (?, 'first_connect', ?)
-            ''', (info['user_id'], now))
-        else:
-            await db.execute('''
-                UPDATE users SET username=?, first_name=?, last_name=?, language_code=?,
-                    is_bot=?, is_premium=?, raw_json=?, last_seen=?, first_seen=COALESCE(first_seen, ?)
-                WHERE user_id=?
-            ''', (info.get('username'), info.get('first_name'), info.get('last_name'), info.get('language_code'),
-                  info.get('is_bot'), info.get('is_premium'), info.get('raw_json'), now, now, info['user_id']))
-            # Legacy-пользователь без first_seen: фиксируем первое подключение
-            if existing['first_seen'] is None:
-                await db.execute('''
-                    INSERT INTO account_events (user_id, event_type, created_at)
-                    VALUES (?, 'first_connect', ?)
-                ''', (info['user_id'], now))
+        await db.execute('''
+            INSERT INTO users (user_id, username, first_name, last_name, language_code,
+                               is_bot, is_premium, raw_json, first_seen, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name,
+                language_code=excluded.language_code, is_bot=excluded.is_bot, is_premium=excluded.is_premium,
+                raw_json=excluded.raw_json, last_seen=excluded.last_seen,
+                first_seen=COALESCE(users.first_seen, excluded.first_seen)
+        ''', (info['user_id'], info.get('username'), info.get('first_name'), info.get('last_name'),
+              info.get('language_code'), info.get('is_bot'), info.get('is_premium'),
+              info.get('raw_json'), now, now))
+        await db.execute('''
+            INSERT OR IGNORE INTO account_events (user_id, event_type, created_at)
+            VALUES (?, 'first_connect', ?)
+        ''', (info['user_id'], now))
         await db.commit()
 
 

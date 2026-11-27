@@ -91,3 +91,14 @@ async def test_users_migration_from_old_schema(tmp_path, monkeypatch):
     user = await db.get_user(1)
     assert user['username'] == 'ivan'
     assert user['first_seen']
+
+
+async def test_record_user_concurrent_same_user(temp_db):
+    import asyncio
+    # Параллельные апдейты одного пользователя не должны падать на UNIQUE и плодить first_connect
+    await asyncio.gather(*[db.record_user(dict(INFO, username=f'u{i}')) for i in range(20)])
+    user = await db.get_user(111)
+    assert user is not None
+    assert user['first_seen']
+    events = await db.get_account_events(111)
+    assert sum(1 for e in events if e['event_type'] == 'first_connect') == 1

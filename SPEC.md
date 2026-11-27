@@ -179,6 +179,7 @@ subscriptions(id PK, user_id, division_id, team_id)
 - Подписка/отписка записывается в `account_events` как `subscribe`/`unsubscribe` с целью (дивизион/команда, id, имя) и временем.
 - Время хранится в UTC ISO; данные запрашиваемы через `get_user`, `get_account_events`.
 - Ошибка записи аккаунта логируется и не прерывает обработку апдейта.
+- Запись идемпотентна и безопасна при параллельных апдейтах одного пользователя: атомарный upsert `users` (`ON CONFLICT`) и `INSERT OR IGNORE` для `first_connect` (частичный UNIQUE-индекс).
 
 ## 5. Нефункциональные требования
 
