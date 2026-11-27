@@ -11,17 +11,29 @@ dependencies = [
     "python-dotenv",
     "apscheduler",
     "aiosqlite",
-    "sqlite-utils>=4.2.1",
 ]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
-# Указываем, что исходники лежат в src/
+# Исходники лежат в src/ как плоские модули (bot, database, scraper).
+# sources = ["src"] убирает префикс src/, чтобы модули ставились на верхний уровень
+# и работали как `import bot`, так и console-script `bot = bot:run`.
 [tool.hatch.build.targets.wheel]
-packages = ["src"]
+only-include = ["src"]
+sources = ["src"]
 
-# Опционально: скрипт для быстрого запуска
 [project.scripts]
-bot = "bot:main"
+bot = "bot:run"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

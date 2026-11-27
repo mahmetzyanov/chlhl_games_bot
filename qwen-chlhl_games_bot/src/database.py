@@ -41,6 +41,14 @@ async def init_db():
             division_id INTEGER,
             team_id INTEGER
         )''')
+        # Убираем возможные дубли перед созданием UNIQUE-индексов (NULL не конфликтует в SQLite)
+        await db.execute('''DELETE FROM subscriptions WHERE id NOT IN (
+            SELECT MIN(id) FROM subscriptions GROUP BY user_id, division_id, team_id
+        )''')
+        await db.execute('''CREATE UNIQUE INDEX IF NOT EXISTS uq_sub_division
+            ON subscriptions (user_id, division_id)''')
+        await db.execute('''CREATE UNIQUE INDEX IF NOT EXISTS uq_sub_team
+            ON subscriptions (user_id, team_id)''')
         await db.commit()
 
 async def save_divisions(divisions):
@@ -89,6 +97,17 @@ async def save_matches(matches, div_mapping, team_mapping):
                       m.get('score1'), m.get('score2'), m.get('is_played')))
                 new_matches.append(m)
             else:
+                # Матч уже есть: обновляем расписание и место (переносы, смена стадиона).
+                # COALESCE сохраняет прежнее значение, если скрапер не смог добыть новое.
+                await db.execute('''
+                    UPDATE matches SET date=?, time=?, team1_name=?, team2_name=?,
+                        division_id=COALESCE(?, division_id),
+                        stadium=COALESCE(?, stadium), address=COALESCE(?, address),
+                        team1_id=COALESCE(?, team1_id), team2_id=COALESCE(?, team2_id)
+                    WHERE chlhl_id=?
+                ''', (m.get('date'), m.get('time'), m.get('team1_name'), m.get('team2_name'),
+                      div_id, m.get('stadium'), m.get('address'), t1_id, t2_id,
+                      m['chlhl_id']))
                 # Если матч уже был, но теперь появился счет — обновляем его
                 if m.get('is_played'):
                     await db.execute('''
@@ -108,6 +127,12 @@ async def get_teams_by_division(div_id):
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("SELECT * FROM teams WHERE division_id = ? ORDER BY name", (div_id,))
         return await cursor.fetchall()
+
+async def get_team(team_id):
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute("SELECT * FROM teams WHERE id = ?", (team_id,))
+        return await cursor.fetchone()
 
 async def get_upcoming_matches_by_div(div_id):
     async with aiosqlite.connect(DB_NAME) as db:
@@ -135,6 +160,7 @@ async def get_past_matches_by_team(team_id):
 
 async def toggle_subscription(user_id, division_id=None, team_id=None):
     async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
         await db.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
         
         if division_id:
