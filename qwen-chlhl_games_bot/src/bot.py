@@ -356,13 +356,9 @@ async def main():
     await db.init_db()
     await update_data(notify_users=False)  # Первичное наполнение БД без спама
 
-    # Расписание обновлений (Челябинск = Asia/Yekaterinburg)
+    # Расписание обновлений: раз в час, в начале часа (Челябинск = Asia/Yekaterinburg)
     scheduler = AsyncIOScheduler(timezone="Asia/Yekaterinburg")
-    scheduler.add_job(update_data, 'cron', hour=8, minute=0, args=(True,))
-    scheduler.add_job(update_data, 'cron', hour=13, minute=0, args=(True,))
-    scheduler.add_job(update_data, 'cron', hour=18, minute=0, args=(True,))
-    scheduler.add_job(update_data, 'cron', hour=23, minute=0, args=(True,))
-    scheduler.add_job(update_data, 'cron', hour=23, minute=55, args=(True,))
+    scheduler.add_job(update_data, 'cron', minute=0, args=(True,))
     scheduler.start()
 
     dp.include_router(router)
