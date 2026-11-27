@@ -22,7 +22,7 @@ Telegram-бот на Python, который:
 
 | Параметр | Значение |
 |---|---|
-| Язык | Python ≥ 3.11 (закреплён 3.13 в `.python-version`) |
+| Язык | Python ≥ 3.11 (закреплён 3.11 в `.python-version`) |
 | Менеджер пакетов | `uv` (есть `uv.lock`, `pyproject.toml`) |
 | Telegram-фреймворк | `aiogram >= 3.0` (async, Router, InlineKeyboardBuilder) |
 | HTTP-клиент | `aiohttp` |
