@@ -1,0 +1,72 @@
+# -*- coding: utf-8 -*-
+"""Сквозной тест: фикстуры HTML → БД → выборки → получатели уведомлений."""
+import scraper
+import database as db
+from conftest import fixture
+
+
+async def test_full_pipeline_from_fixtures(tmp_path):
+    conn = await db.connect(tmp_path / "it.db")
+
+    # 1. Скрапинг на фикстурах (дата нормализуется относительно 2026-11-28)
+    from datetime import date
+    today = date(2026, 11, 28)
+    divisions = scraper.parse_divisions(fixture("main.html"))
+    teams = scraper.parse_teams_html(fixture("teams.html"), 1067194)
+    matches = scraper.parse_matches_list_html(fixture("division.html"), 1067194,
+                                              today=today)
+    details = scraper.parse_match_details_html(fixture("match.html"))
+    for m in matches:
+        m.team1_id, m.team2_id = details["team1_id"], details["team2_id"]
+        m.stadium, m.address = details["stadium"], details["address"]
+
+    # 2. Сохранение
+    await db.save_divisions(conn, [d.__dict__ for d in divisions])
+    await db.save_teams(conn, [t.__dict__ for t in teams])
+    new_matches = await db.save_matches(conn, [m.__dict__ for m in matches])
+
+    # 3. Данные в БД
+    divisions_db = await db.get_divisions(conn)
+    assert {d["name"] for d in divisions_db} == {
+        "Любитель-А", "Любитель-Б", "Прогресс", "Прогресс-А", "Прогресс-Б",
+        "Дебютант", "Разрядник & Мастер"}
+    teams_db = await db.get_teams_by_division(
+        conn, (await db.get_division_by_chlhl_id(conn, 1067194))["id"])
+    assert len(teams_db) == 3
+    upcoming = await db.get_upcoming_by_division(
+        conn, (await db.get_division_by_chlhl_id(conn, 1067194))["id"])
+    assert len(upcoming) == 2 and all(r["stadium"] == "Академия хоккея Трактор"
+                                      for r in upcoming)
+    # 4. Новые предстоящие — для уведомлений
+    assert {m["chlhl_id"] for m in new_matches} == {5975999, 5976000}
+
+    # 5. Подписчики нового матча: дивизион + обе команды, без дублей
+    await db.toggle_subscription(conn, 1, "division", 1067194, "Любитель-А")
+    await db.toggle_subscription(conn, 2, "team", 1277249, "Урал")
+    await db.toggle_subscription(conn, 2, "division", 1067194, "Любитель-А")
+    await db.toggle_subscription(conn, 3, "team", 1410309, "Модерн Гласс")
+    users = await db.get_subscribers_for_match(conn, 1067194, 1277249, 1410309)
+    assert users == {1, 2, 3}
+
+    # 6. Повторный прогон не меняет «новизну» и не создаёт дублей
+    assert await db.save_matches(conn, [m.__dict__ for m in matches]) == []
+    await conn.close()
+
+
+async def test_dates_iso_in_database(tmp_path):
+    from datetime import date
+    conn = await db.connect(tmp_path / "iso.db")
+    division = {"chlhl_id": 1067194, "name": "Любитель-А", "url": None}
+    await db.save_divisions(conn, [division])
+    matches = scraper.parse_matches_list_html(fixture("division.html"), 1067194,
+                                              today=date(2026, 11, 28))
+    await db.save_matches(conn, [m.__dict__ for m in matches])
+    rows = await (await conn.execute("SELECT date FROM matches")).fetchall()
+    for row in rows:
+        assert len(row["date"]) == 10 and row["date"][4] == "-"
+    await conn.close()
+
+
+async def test_bot_module_imports_clean():
+    """Импорт bot не тянет сеть и не требует токена."""
+    import bot  # noqa: F401

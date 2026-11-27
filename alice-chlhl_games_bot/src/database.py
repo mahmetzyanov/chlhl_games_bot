@@ -1,0 +1,450 @@
+# -*- coding: utf-8 -*-
+"""Слой хранения: SQLite через aiosqlite.
+
+Файл БД — ``data/chlhl_bot.db``, папка ``data/`` создаётся при инициализации.
+Модуль не знает о Telegram; датаклассы скрапера сюда не передаются — только
+скалярные значения. Все вызовы асинхронные; даты — ISO ``YYYY-MM-DD``, время
+событий — UTC ISO.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any, Optional
+
+import aiosqlite
+
+log = logging.getLogger(__name__)
+
+DB_PATH = Path("data/chlhl_bot.db")
+
+# Даты событий записываются в UTC ISO
+def utc_now() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS divisions (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    chlhl_id INTEGER UNIQUE NOT NULL,
+    name     TEXT NOT NULL,
+    url      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS teams (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    chlhl_id    INTEGER UNIQUE NOT NULL,
+    division_id INTEGER REFERENCES divisions(id),
+    name        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_teams_division ON teams(division_id);
+
+CREATE TABLE IF NOT EXISTS matches (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    chlhl_id     INTEGER UNIQUE NOT NULL,
+    division_id  INTEGER REFERENCES divisions(id),
+    team1_id     INTEGER,
+    team2_id     INTEGER,
+    team1_name   TEXT NOT NULL,
+    team2_name   TEXT NOT NULL,
+    date         TEXT,
+    time         TEXT,
+    stadium      TEXT,
+    address      TEXT,
+    score1       INTEGER,
+    score2       INTEGER,
+    is_played    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_matches_division_date ON matches(division_id, date);
+CREATE INDEX IF NOT EXISTS idx_matches_team1 ON matches(team1_id);
+CREATE INDEX IF NOT EXISTS idx_matches_team2 ON matches(team2_id);
+
+CREATE TABLE IF NOT EXISTS users (
+    user_id       INTEGER PRIMARY KEY,
+    username      TEXT,
+    first_name    TEXT,
+    last_name     TEXT,
+    language_code TEXT,
+    is_bot        INTEGER,
+    is_premium    INTEGER,
+    raw_json      TEXT,
+    first_seen    TEXT,
+    last_seen     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS account_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL,
+    event_type  TEXT NOT NULL,
+    target_type TEXT,
+    target_id   INTEGER,
+    target_name TEXT,
+    created_at  TEXT NOT NULL
+);
+-- Идемпотентный first_connect: ровно одно событие на пользователя
+CREATE UNIQUE INDEX IF NOT EXISTS idx_account_events_first_connect
+    ON account_events(user_id) WHERE event_type = 'first_connect';
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL,
+    division_id INTEGER REFERENCES divisions(id),
+    team_id     INTEGER REFERENCES teams(id)
+);
+-- Ровно одно из полей division_id / team_id заполнено; уникальность пары
+-- (user_id, цель) обеспечивается на уровне схемы
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_user_division
+    ON subscriptions(user_id, division_id) WHERE division_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_user_team
+    ON subscriptions(user_id, team_id) WHERE team_id IS NOT NULL;
+"""
+
+# Миграция старой таблицы users(user_id): добавление недостающих колонок
+_USERS_COLUMNS = {
+    "username": "TEXT", "first_name": "TEXT", "last_name": "TEXT",
+    "language_code": "TEXT", "is_bot": "INTEGER", "is_premium": "INTEGER",
+    "raw_json": "TEXT", "first_seen": "TEXT", "last_seen": "TEXT",
+}
+
+
+async def connect(db_path: Path | str = DB_PATH) -> aiosqlite.Connection:
+    """Открывает соединение, создаёт схему и мигрирует старые базы."""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = await aiosqlite.connect(path)
+    conn.row_factory = aiosqlite.Row
+    await conn.executescript(SCHEMA)
+    columns_cursor = await conn.execute("PRAGMA table_info(users)")
+    columns = {row[1] for row in await columns_cursor.fetchall()}
+    for column, col_type in _USERS_COLUMNS.items():
+        if column not in columns:
+            await conn.execute(f"ALTER TABLE users ADD COLUMN {column} {col_type}")
+    await conn.commit()
+    return conn
+
+
+# ------------------------------------------------------------------ сборка
+
+async def save_divisions(conn: aiosqlite.Connection,
+                         divisions: list[dict]) -> None:
+    """Сохраняет дивизионы идемпотентно (ключ chlhl_id)."""
+    for d in divisions:
+        await conn.execute(
+            """INSERT INTO divisions(chlhl_id, name, url) VALUES(?, ?, ?)
+               ON CONFLICT(chlhl_id) DO UPDATE SET
+                 name = excluded.name, url = excluded.url""",
+            (d["chlhl_id"], d["name"], d.get("url")),
+        )
+    await conn.commit()
+
+
+async def save_teams(conn: aiosqlite.Connection, teams: list[dict]) -> None:
+    """Сохраняет команды идемпотентно (ключ chlhl_id).
+
+    Команды с неизвестным дивизионом (его нет в БД) пропускаются с логом.
+    """
+    division_ids = {
+        row["chlhl_id"]: row["id"] for row in
+        await (await conn.execute("SELECT id, chlhl_id FROM divisions")).fetchall()
+    }
+    for t in teams:
+        division_id = division_ids.get(t["division_chlhl_id"])
+        if division_id is None:
+            log.warning("Команда %s: дивизион %s не найден в БД — пропущена",
+                        t["chlhl_id"], t["division_chlhl_id"])
+            continue
+        await conn.execute(
+            """INSERT INTO teams(chlhl_id, division_id, name) VALUES(?, ?, ?)
+               ON CONFLICT(chlhl_id) DO UPDATE SET
+                 division_id = excluded.division_id, name = excluded.name""",
+            (t["chlhl_id"], division_id, t["name"]),
+        )
+    await conn.commit()
+
+
+async def save_matches(conn: aiosqlite.Connection, matches: list[dict]) -> list[dict]:
+    """Сохраняет матчи идемпотентно (ключ chlhl_id).
+
+    Обновление существующего матча:
+    - при появлении счёта обновляются ``score1/score2/is_played``;
+    - при изменении даты/времени/стадиона/адреса соответствующие поля
+      тоже обновляются.
+
+    Возвращает список **новых** предстоящих матчей (для уведомлений).
+    """
+    division_ids = {
+        row["chlhl_id"]: row["id"] for row in
+        await (await conn.execute("SELECT id, chlhl_id FROM divisions")).fetchall()
+    }
+    new_matches: list[dict] = []
+    for m in matches:
+        division_id = division_ids.get(m["division_chlhl_id"])
+        if division_id is None:
+            log.warning("Матч %s: дивизион %s не найден в БД — пропущен",
+                        m["chlhl_id"], m["division_chlhl_id"])
+            continue
+        existing = await (await conn.execute(
+            "SELECT is_played FROM matches WHERE chlhl_id = ?", (m["chlhl_id"],),
+        )).fetchone()
+        is_played = bool(m.get("is_played")) or bool(existing["is_played"]) if existing else bool(m.get("is_played"))
+        await conn.execute(
+            """INSERT INTO matches(chlhl_id, division_id, team1_id, team2_id,
+                                   team1_name, team2_name, date, time,
+                                   stadium, address, score1, score2, is_played)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(chlhl_id) DO UPDATE SET
+                 team1_id   = COALESCE(excluded.team1_id, team1_id),
+                 team2_id   = COALESCE(excluded.team2_id, team2_id),
+                 team1_name = excluded.team1_name,
+                 team2_name = excluded.team2_name,
+                 date       = COALESCE(excluded.date, date),
+                 time       = COALESCE(excluded.time, time),
+                 stadium    = COALESCE(excluded.stadium, stadium),
+                 address    = COALESCE(excluded.address, address),
+                 score1     = COALESCE(excluded.score1, score1),
+                 score2     = COALESCE(excluded.score2, score2),
+                 is_played  = excluded.is_played OR is_played""",
+            (m["chlhl_id"], division_id, m.get("team1_id"), m.get("team2_id"),
+             m["team1_name"], m["team2_name"], m.get("date"), m.get("time"),
+             m.get("stadium"), m.get("address"),
+             m.get("score1"), m.get("score2"), int(is_played)),
+        )
+        if existing is None and not is_played:
+            new_matches.append(m)
+    await conn.commit()
+    return new_matches
+
+
+# ----------------------------------------------------------------- выборки
+
+async def get_divisions(conn: aiosqlite.Connection) -> list:
+    return await (await conn.execute(
+        "SELECT * FROM divisions ORDER BY name")).fetchall()
+
+
+async def get_division_by_chlhl_id(conn: aiosqlite.Connection,
+                                   chlhl_id: int) -> Optional[aiosqlite.Row]:
+    return await (await conn.execute(
+        "SELECT * FROM divisions WHERE chlhl_id = ?", (chlhl_id,))).fetchone()
+
+
+async def get_team_by_chlhl_id(conn: aiosqlite.Connection,
+                               chlhl_id: int) -> Optional[aiosqlite.Row]:
+    return await (await conn.execute(
+        """SELECT t.*, d.chlhl_id AS division_chlhl_id
+           FROM teams t LEFT JOIN divisions d ON d.id = t.division_id
+           WHERE t.chlhl_id = ?""", (chlhl_id,))).fetchone()
+
+
+async def get_teams_by_division(conn: aiosqlite.Connection,
+                                division_id: int) -> list:
+    return await (await conn.execute(
+        "SELECT * FROM teams WHERE division_id = ? ORDER BY name",
+        (division_id,))).fetchall()
+
+
+async def get_upcoming_by_division(conn: aiosqlite.Connection,
+                                   division_id: int) -> list:
+    return await (await conn.execute(
+        """SELECT * FROM matches
+           WHERE division_id = ? AND is_played = 0
+           ORDER BY date, time""", (division_id,))).fetchall()
+
+
+async def get_upcoming_by_team(conn: aiosqlite.Connection,
+                               team_chlhl_id: int) -> list:
+    """Предстоящие матчи команды (chlhl-идентификатор, и team1, и team2)."""
+    return await (await conn.execute(
+        """SELECT * FROM matches
+           WHERE is_played = 0 AND (team1_id = ? OR team2_id = ?)
+           ORDER BY date, time""", (team_chlhl_id, team_chlhl_id))).fetchall()
+
+
+async def get_past_by_division(conn: aiosqlite.Connection,
+                               division_id: int, limit: int = 20) -> list:
+    return await (await conn.execute(
+        """SELECT * FROM matches
+           WHERE division_id = ? AND is_played = 1
+           ORDER BY date DESC, time DESC LIMIT ?""",
+        (division_id, limit))).fetchall()
+
+
+async def get_past_by_team(conn: aiosqlite.Connection,
+                           team_chlhl_id: int, limit: int = 20) -> list:
+    """Прошедшие матчи команды (chlhl-идентификатор), от новых к старым."""
+    return await (await conn.execute(
+        """SELECT * FROM matches
+           WHERE is_played = 1 AND (team1_id = ? OR team2_id = ?)
+           ORDER BY date DESC, time DESC LIMIT ?""",
+        (team_chlhl_id, team_chlhl_id, limit))).fetchall()
+
+
+# -------------------------------------------------------------- подписки
+
+async def toggle_subscription(conn: aiosqlite.Connection, user_id: int,
+                              kind: str, chlhl_id: int, name: str) -> bool:
+    """Переключает подписку на дивизион или команду.
+
+    Возвращает ``True``, если после вызова пользователь подписан, и ``False``,
+    если отписан. Событие ``subscribe``/``unsubscribe`` записывается со
+    временем в UTC ISO.
+    """
+    created_at = utc_now()
+    if kind == "division":
+        row = await get_division_by_chlhl_id(conn, chlhl_id)
+        internal_id = row["id"] if row else None
+    elif kind == "team":
+        row = await get_team_by_chlhl_id(conn, chlhl_id)
+        internal_id = row["id"] if row else None
+    else:
+        raise ValueError(f"Неизвестный тип подписки: {kind}")
+
+    if internal_id is None:
+        log.warning("Подписка: цель %s/%s не найдена в БД", kind, chlhl_id)
+        raise LookupError(f"{kind} {chlhl_id} not found")
+
+    column = "division_id" if kind == "division" else "team_id"
+    column_value = internal_id if kind == "division" else row["id"]
+
+    existing = await (await conn.execute(
+        f"SELECT id FROM subscriptions WHERE user_id = ? AND {column} = ?",
+        (user_id, column_value))).fetchone()
+    if existing:
+        await conn.execute("DELETE FROM subscriptions WHERE id = ?", (existing["id"],))
+        subscribed = False
+        event_type = "unsubscribe"
+    else:
+        await conn.execute(
+            f"INSERT INTO subscriptions(user_id, {column}) VALUES(?, ?)",
+            (user_id, column_value))
+        subscribed = True
+        event_type = "subscribe"
+    await conn.execute(
+        """INSERT INTO account_events(user_id, event_type, target_type, target_id,
+                                      target_name, created_at)
+           VALUES(?, ?, ?, ?, ?, ?)""",
+        (user_id, event_type, kind, chlhl_id, name, created_at))
+    await conn.commit()
+    return subscribed
+
+
+async def get_user_subscriptions(conn: aiosqlite.Connection, user_id: int) -> list[dict]:
+    """Активные подписки пользователя с именами целей."""
+    rows = await (await conn.execute(
+        """SELECT s.id, s.division_id, s.team_id, d.chlhl_id AS division_chlhl_id,
+                  d.name AS division_name, t.chlhl_id AS team_chlhl_id,
+                  t.name AS team_name
+           FROM subscriptions s
+           LEFT JOIN divisions d ON d.id = s.division_id
+           LEFT JOIN teams t ON t.id = s.team_id
+           WHERE s.user_id = ?
+           ORDER BY s.id""",
+        (user_id,))).fetchall()
+    return [
+        {"kind": "division" if r["division_id"] else "team",
+         "chlhl_id": r["division_chlhl_id"] if r["division_id"] else r["team_chlhl_id"],
+         "name": r["division_name"] if r["division_id"] else r["team_name"]}
+        for r in rows
+    ]
+
+
+async def get_subscribers_for_match(conn: aiosqlite.Connection,
+                                    division_chlhl_id: int,
+                                    team1_chlhl_id: Optional[int],
+                                    team2_chlhl_id: Optional[int]) -> set[int]:
+    """Подписчики дивизиона матча и обеих команд (дедупликация по user_id)."""
+    division = await get_division_by_chlhl_id(conn, division_chlhl_id)
+    division_internal = division["id"] if division else -1
+
+    team_condition = ""
+    params: list = [division_internal]
+    for team_chlhl_id in (team1_chlhl_id, team2_chlhl_id):
+        if team_chlhl_id is None:
+            continue
+        team = await get_team_by_chlhl_id(conn, team_chlhl_id)
+        if team is None:
+            continue
+        team_condition += f" OR team_id = {int(team['id'])}"
+
+    rows = await (await conn.execute(
+        f"""SELECT DISTINCT user_id FROM subscriptions
+            WHERE division_id = ?{team_condition}""",
+        params)).fetchall()
+    return {r["user_id"] for r in rows}
+
+
+# ------------------------------------------------------ пользователи/события
+
+async def upsert_user(conn: aiosqlite.Connection, user_id: int,
+                      username: Optional[str] = None,
+                      first_name: Optional[str] = None,
+                      last_name: Optional[str] = None,
+                      language_code: Optional[str] = None,
+                      is_bot: bool = False,
+                      is_premium: bool = False,
+                      raw: Optional[dict] = None) -> None:
+    """Атомарно сохраняет/обновляет карточку пользователя.
+
+    Поля обновляются на каждый апдейт; ``first_seen`` остаётся от первой
+    записи. Безопасен при параллельных апдейтах одного пользователя
+    (``ON CONFLICT``, а не SELECT-then-INSERT).
+    """
+    now = utc_now()
+    await conn.execute(
+        """INSERT INTO users(user_id, username, first_name, last_name,
+                             language_code, is_bot, is_premium, raw_json,
+                             first_seen, last_seen)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             username      = excluded.username,
+             first_name    = excluded.first_name,
+             last_name     = excluded.last_name,
+             language_code = excluded.language_code,
+             is_bot        = excluded.is_bot,
+             is_premium    = excluded.is_premium,
+             raw_json      = excluded.raw_json,
+             last_seen     = excluded.last_seen""",
+        (user_id, username, first_name, last_name, language_code,
+         int(is_bot), int(is_premium),
+         json.dumps(raw, ensure_ascii=False) if raw is not None else None,
+         now, now))
+    await conn.commit()
+
+
+async def record_first_connect(conn: aiosqlite.Connection, user_id: int) -> bool:
+    """Фиксирует время первого подключения.
+
+    Возвращает ``True``, если это первый апдейт пользователя. Идемпотентен
+    за счёт частичного UNIQUE-индекса — гонки при параллельных апдейтах
+    безопасны.
+    """
+    cursor = await conn.execute(
+        """INSERT OR IGNORE INTO account_events(user_id, event_type, created_at)
+           VALUES(?, 'first_connect', ?)""",
+        (user_id, utc_now()))
+    await conn.commit()
+    return cursor.rowcount == 1
+
+
+async def record_event(conn: aiosqlite.Connection, user_id: int,
+                       event_type: str, target_type: Optional[str] = None,
+                       target_id: Optional[int] = None,
+                       target_name: Optional[str] = None) -> None:
+    await conn.execute(
+        """INSERT INTO account_events(user_id, event_type, target_type,
+                                      target_id, target_name, created_at)
+           VALUES(?, ?, ?, ?, ?, ?)""",
+        (user_id, event_type, target_type, target_id, target_name, utc_now()))
+    await conn.commit()
+
+
+async def get_user(conn: aiosqlite.Connection, user_id: int) -> Optional[aiosqlite.Row]:
+    return await (await conn.execute(
+        "SELECT * FROM users WHERE user_id = ?", (user_id,))).fetchone()
+
+
+async def get_account_events(conn: aiosqlite.Connection, user_id: int) -> list:
+    return await (await conn.execute(
+        """SELECT * FROM account_events WHERE user_id = ?
+           ORDER BY created_at, id""", (user_id,))).fetchall()
