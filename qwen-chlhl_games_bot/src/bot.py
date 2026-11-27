@@ -15,14 +15,48 @@ from dotenv import load_dotenv
 import database as db
 import scraper
 
+
+def setup_logging():
+    """Консольное логирование (INFO) + опциональное файловое по уровням.
+
+    Файловое логирование по умолчанию выключено. Включается через .env:
+      LOG_FILE_ENABLED=true, LOG_FILE=bot.log, LOG_LEVEL=DEBUG|INFO|WARNING|ERROR.
+    """
+    root = logging.getLogger()
+    console = logging.StreamHandler()
+    console.setLevel(logging.INFO)
+    console.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+    root.addHandler(console)
+    root.setLevel(logging.INFO)
+
+    enabled = os.getenv("LOG_FILE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    if not enabled:
+        return
+
+    level_name = os.getenv("LOG_LEVEL", "INFO").strip().upper()
+    level = getattr(logging, level_name, None)
+    if level not in (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR):
+        root.warning("Неизвестный LOG_LEVEL=%s — используется INFO", level_name)
+        level, level_name = logging.INFO, "INFO"
+
+    path = os.getenv("LOG_FILE", "bot.log")
+    file_handler = logging.FileHandler(path, encoding="utf-8")
+    file_handler.setLevel(level)
+    file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s:%(name)s:%(message)s"))
+    root.addHandler(file_handler)
+    # Опускаем корневой уровень, чтобы сообщения ниже INFO (DEBUG) доходили до файла
+    root.setLevel(min(logging.INFO, level))
+    root.info("Файловое логирование включено: %s (уровень %s)", path, level_name)
+
+
 load_dotenv()
+setup_logging()
 BOT_TOKEN = os.getenv('BOT_TOKEN')
 if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN не задан. Скопируйте .env-example в .env и укажите токен бота.")
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 router = Router()
-logging.basicConfig(level=logging.INFO)
 
 _update_lock = asyncio.Lock()
 
