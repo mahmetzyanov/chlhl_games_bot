@@ -21,7 +21,7 @@ from pathlib import Path
 
 import aiohttp  # noqa: F401 — зависимость скрапера, поддерживает uv-окружение
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import CommandStart
 from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, Message, Update, User)
@@ -322,11 +322,53 @@ async def show_division_list(callback: CallbackQuery, mode: str,
 
 
 async def show_matches(callback: CallbackQuery, rows: list, played: bool,
-                       back_to: str) -> None:
-    cards = [format_match_card(row, played) for row in rows]
-    empty_text = "Нет прошедших игр" if played else "Нет предстоящих игр"
-    await show_message_list(callback.message, cards, empty_text,
-                            match_list_kb(back_to))
+                       back_to: str, page: int = 0, origin: str | None = None) -> None:
+    origin = origin or callback.data
+    pages = max(1, (len(rows) + 9) // 10)
+    page = min(max(0, page), pages - 1)
+    cards = [format_match_card(row, played) for row in rows[page * 10:(page + 1) * 10]]
+    text = "\n\n".join(cards) if cards else ("Нет прошедших игр" if played else "Нет предстоящих игр")
+    # При длинных карточках показываем безопасный текст без разрыва HTML-сущностей.
+    if len(text) > 4000:
+        text = esc("\n\n".join(re.sub(r'<[^>]+>', '', card) for card in cards)[:1900])
+    builder = InlineKeyboardBuilder()
+    buttons = []
+    if page:
+        buttons.append(InlineKeyboardButton(text="⬅️", callback_data=f"page:{origin}:{page-1}"))
+    if page + 1 < pages:
+        buttons.append(InlineKeyboardButton(text="➡️", callback_data=f"page:{origin}:{page+1}"))
+    if buttons:
+        builder.row(*buttons)
+    builder.row(*_back_row(back_to), *_main_menu_row())
+    await safe_edit(callback.message, text, builder.as_markup())
+
+
+@router.callback_query(F.data.startswith("page:"))
+async def cb_match_page(callback: CallbackQuery) -> None:
+    try:
+        _, origin, page_str = callback.data.split(":")
+        page = int(page_str)
+        mode, source_id = parse_callback(origin)
+        if mode not in ("future_div", "past_div", "future_team", "past_team") or source_id is None:
+            raise ValueError
+        played = mode.startswith("past")
+        conn = db_conn()
+        if mode.endswith("_div"):
+            division = await db.get_division_by_chlhl_id(conn, source_id)
+            if not division:
+                raise ValueError
+            rows = await (db.get_past_by_division(conn, division['id'], limit=-1) if played else db.get_upcoming_by_division(conn, division['id']))
+            back = "past_by_div" if played else "future_by_div"
+        else:
+            team = await db.get_team_by_chlhl_id(conn, source_id)
+            if not team:
+                raise ValueError
+            rows = await (db.get_past_by_team(conn, source_id, limit=-1) if played else db.get_upcoming_by_team(conn, source_id))
+            back = f"{'past' if played else 'future'}_team_div_{team['division_chlhl_id']}"
+        await show_matches(callback, rows, played, back, page, origin)
+        await callback.answer()
+    except (ValueError, TypeError):
+        await callback.answer("Страница недоступна", show_alert=True)
 
 
 @router.callback_query(F.data.regexp(r"^future_div_(\d+)$"))
@@ -354,7 +396,7 @@ async def cb_past_div(callback: CallbackQuery) -> None:
                         section_menu_kb("past", back_to="menu_past"))
         await callback.answer()
         return
-    rows = await db.get_past_by_division(conn, division["id"])
+    rows = await db.get_past_by_division(conn, division["id"], limit=-1)
     await show_matches(callback, rows, played=True, back_to="past_by_div")
     await callback.answer()
 
@@ -435,7 +477,7 @@ async def cb_past_team(callback: CallbackQuery) -> None:
                         section_menu_kb("past", back_to="menu_past"))
         await callback.answer()
         return
-    rows = await db.get_past_by_team(conn, team_chlhl_id)
+    rows = await db.get_past_by_team(conn, team_chlhl_id, limit=-1)
     await show_matches(
         callback, rows, played=True,
         back_to=f"past_team_div_{team['division_chlhl_id']}")
@@ -563,7 +605,7 @@ async def render_subs_list(callback: CallbackQuery) -> None:
         icon = "🏆" if s["kind"] == "division" else "🏒"
         builder.row(InlineKeyboardButton(
             text=f"{icon} {s['name']} — ❌ отписаться",
-            callback_data=f"unsub_{s['kind']}_{s['chlhl_id']}"))
+            callback_data=f"unsub_{'div' if s['kind'] == 'division' else 'team'}_{s['chlhl_id']}"))
     builder.row(*_back_row("menu_subs"), *_main_menu_row())
     await safe_edit(callback.message, "🔔 Твои подписки:", builder.as_markup())
 
@@ -644,22 +686,27 @@ async def update_data(bot: Bot | None = None) -> None:
     Защита от наложения обновлений — ``asyncio.Lock``. Ошибка обновления
     логируется и не роняет бота; при недоступности сайта бот отвечает из БД.
     """
+    if _update_lock.locked():
+        return
     async with _update_lock:
+        conn = None
         try:
-            divisions, teams, matches = await scraper.run_scraper()
+            divisions, teams, matches, successful = await scraper.run_scraper(with_status=True)
             if not divisions:
                 log.warning("Обновление пропущено: сайт недоступен или пуст")
                 return
-            conn = db_conn()
+            conn = await db.connect()
             await db.save_divisions(conn, [d.__dict__ for d in divisions])
             await db.save_teams(conn, [t.__dict__ for t in teams])
-            new_matches = await db.save_matches(conn, [m.__dict__ for m in matches])
-            if bot is not None and new_matches:
-                await notify_new_matches(bot, conn, new_matches)
+            new_matches = await db.save_matches(conn, [m.__dict__ for m in matches],
+                                                successful_divisions=successful, notify=bot is not None)
             log.info("Обновление завершено: матчей %s, новых %s",
                      len(matches), len(new_matches))
         except Exception:
             log.exception("Ошибка обновления данных")
+        finally:
+            if conn is not None:
+                await conn.close()
 
 
 async def notify_new_matches(bot: Bot, conn, new_matches: list[dict]) -> None:
@@ -689,6 +736,54 @@ async def notify_new_matches(bot: Bot, conn, new_matches: list[dict]) -> None:
                 log.warning("Не удалось доставить уведомление пользователю %s: %s",
                             user_id, exc)
             await asyncio.sleep(NOTIFY_THROTTLE)
+
+
+_delivery_lock = asyncio.Lock()
+
+
+async def deliver_pending(bot: Bot) -> None:
+    """Доставляет сохранённые события; временные ошибки оставляют их в очереди."""
+    if _delivery_lock.locked():
+        return
+    async with _delivery_lock:
+        conn = await db.connect()
+        try:
+            rows = await (await conn.execute("""
+                SELECT n.id AS delivery_id, n.user_id, m.*, d.name AS division_name
+                FROM notification_deliveries n
+                JOIN upcoming_matches m ON m.chlhl_id=n.match_source_id
+                JOIN divisions d ON d.id=m.division_id
+                WHERE n.status='pending' AND (n.next_attempt_at IS NULL OR n.next_attempt_at<=?)
+                ORDER BY n.id LIMIT 100
+            """, (db.utc_now(),))).fetchall()
+            for m in rows:
+                users = await db.get_subscribers_for_match(conn, (await (await conn.execute(
+                    "SELECT chlhl_id FROM divisions WHERE id=?", (m['division_id'],))).fetchone())[0],
+                    m['team1_id'], m['team2_id'])
+                if m['user_id'] not in users:
+                    await conn.execute("UPDATE notification_deliveries SET status='cancelled' WHERE id=?", (m['delivery_id'],))
+                    await conn.commit()
+                    continue
+                text = (f"🆕 Новая игра: <b>{esc(m['team1_name'])} – {esc(m['team2_name'])}</b>\n"
+                        f"🏆 {esc(m['division_name'])}\n"
+                        f"📅 {esc(m['date'] or 'Уточняется')} {esc(m['time'] or 'Уточняется')}\n"
+                        f"🏟 {esc(m['stadium'] or 'Уточняется')}\n📍 {esc(m['address'] or 'Уточняется')}")
+                try:
+                    await bot.send_message(m['user_id'], text, parse_mode='HTML')
+                except TelegramForbiddenError:
+                    await conn.execute("UPDATE notification_deliveries SET status='failed', attempts=attempts+1 WHERE id=?", (m['delivery_id'],))
+                except Exception as exc:
+                    from datetime import datetime, timedelta, timezone
+                    delay = max(60, getattr(exc, 'retry_after', 60))
+                    next_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec='seconds')
+                    await conn.execute("UPDATE notification_deliveries SET attempts=attempts+1, next_attempt_at=? WHERE id=?", (next_at, m['delivery_id']))
+                    log.warning("Не удалось доставить уведомление пользователю %s: %s", m['user_id'], exc)
+                else:
+                    await conn.execute("UPDATE notification_deliveries SET status='sent', sent_at=?, attempts=attempts+1 WHERE id=?", (db.utc_now(), m['delivery_id']))
+                await conn.commit()
+                await asyncio.sleep(NOTIFY_THROTTLE)
+        finally:
+            await conn.close()
 
 
 # ============================================================== логирование
@@ -745,7 +840,9 @@ async def main(token: str) -> None:
     scheduler.add_job(
         functools.partial(update_data_with_notify, bot), "cron",
         minute=0, timezone=TIMEZONE, max_instances=1)
+    scheduler.add_job(deliver_pending, "interval", seconds=60, args=(bot,), max_instances=1)
     scheduler.start()
+    delivery_task = asyncio.create_task(deliver_pending(bot))
 
     dispatcher = Dispatcher()
     dispatcher.update.outer_middleware(AccountLoggingMiddleware(_conn))
@@ -755,7 +852,8 @@ async def main(token: str) -> None:
     finally:
         scheduler.shutdown(wait=False)
         initial_update.cancel()
-        await asyncio.gather(initial_update, return_exceptions=True)
+        delivery_task.cancel()
+        await asyncio.gather(initial_update, delivery_task, return_exceptions=True)
         await _conn.close()
 
 

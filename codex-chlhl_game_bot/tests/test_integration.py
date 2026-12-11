@@ -70,3 +70,29 @@ async def test_dates_iso_in_database(tmp_path):
 async def test_bot_module_imports_clean():
     """Импорт bot не тянет сеть и не требует токена."""
     import bot  # noqa: F401
+
+
+async def test_delivery_queue_rechecks_subscription(tmp_path, monkeypatch):
+    import bot
+    path = tmp_path / 'queue.db'
+    conn = await db.connect(path)
+    division = {'chlhl_id': 7, 'name': 'Лига', 'url': 'https://chlhl.ru/tournament/7'}
+    await db.save_divisions(conn, [division])
+    await db.toggle_subscription(conn, 123, 'division', 7, 'Лига')
+    match = {'chlhl_id': 1, 'division_chlhl_id': 7, 'team1_name': 'A', 'team2_name': 'B', 'is_played': False}
+    await db.save_matches(conn, [], successful_divisions={7})
+    await db.save_matches(conn, [match], successful_divisions={7}, notify=True)
+    await db.toggle_subscription(conn, 123, 'division', 7, 'Лига')
+    await conn.close()
+    original_connect = db.connect
+    async def open_test_db():
+        return await original_connect(path)
+    monkeypatch.setattr(db, 'connect', open_test_db)
+    class FakeBot:
+        async def send_message(self, *args, **kwargs):
+            raise AssertionError('Cancelled subscription received a notification')
+    await bot.deliver_pending(FakeBot())
+    conn = await original_connect(path)
+    row = await (await conn.execute('SELECT status FROM notification_deliveries')).fetchone()
+    assert row['status'] == 'cancelled'
+    await conn.close()

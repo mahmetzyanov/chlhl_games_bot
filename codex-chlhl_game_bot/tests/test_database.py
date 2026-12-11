@@ -167,6 +167,7 @@ async def test_toggle_subscription_round_trip(tmp_path):
     assert await db.get_user_subscriptions(conn, 42) == []
     events = await db.get_account_events(conn, 42)
     assert [e["event_type"] for e in events] == ["subscribe", "unsubscribe"]
+    await conn.close()
 
 
 async def test_subscriptions_unique_indexes(tmp_path):
@@ -232,4 +233,36 @@ async def test_upsert_user_preserves_first_seen(tmp_path):
 async def test_get_user_unknown(tmp_path):
     conn = await init(tmp_path / "o.db")
     assert await db.get_user(conn, 123456) is None
+    await conn.close()
+
+
+async def test_match_tables_transition_and_reopen(tmp_path):
+    path = tmp_path / 'transition.db'
+    conn = await init(path)
+    original = make_match()
+    await db.save_matches(conn, [original])
+    await db.save_matches(conn, [{**original, 'is_played': True, 'score1': 0, 'score2': 0, 'stadium': None}])
+    assert (await (await conn.execute('SELECT COUNT(*) FROM upcoming_matches')).fetchone())[0] == 0
+    row = await (await conn.execute('SELECT * FROM finished_matches')).fetchone()
+    assert (row['score1'], row['score2'], row['stadium']) == (0, 0, original['stadium'])
+    await conn.close()
+    conn = await db.connect(path)
+    assert (await (await conn.execute('SELECT COUNT(*) FROM matches')).fetchone())[0] == 1
+    await conn.close()
+
+
+async def test_initial_sync_and_queue_are_per_division(tmp_path):
+    path = tmp_path / 'queue.db'
+    conn = await init(path)
+    await db.toggle_subscription(conn, 42, 'division', DIV['chlhl_id'], DIV['name'])
+    await db.toggle_subscription(conn, 42, 'team', TEAM['chlhl_id'], TEAM['name'])
+    await db.save_matches(conn, [make_match(1)], successful_divisions={DIV['chlhl_id']}, notify=True)
+    assert (await (await conn.execute('SELECT COUNT(*) FROM notification_deliveries')).fetchone())[0] == 0
+    await db.save_matches(conn, [make_match(2)], successful_divisions={DIV['chlhl_id']}, notify=True)
+    await db.save_matches(conn, [make_match(2)], successful_divisions={DIV['chlhl_id']}, notify=True)
+    rows = await (await conn.execute('SELECT user_id, match_source_id FROM notification_deliveries')).fetchall()
+    assert [(r['user_id'], r['match_source_id']) for r in rows] == [(42, 2)]
+    await conn.close()
+    conn = await db.connect(path)
+    assert (await (await conn.execute('SELECT COUNT(*) FROM notification_deliveries WHERE status="pending"')).fetchone())[0] == 1
     await conn.close()

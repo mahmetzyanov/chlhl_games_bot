@@ -306,10 +306,11 @@ async def fetch(url: str) -> Optional[str]:
 _fetch_semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
 
 
-async def _gather_with_details(divisions: list[Division]) -> tuple[list[Team], list[Match]]:
+async def _gather_with_details(divisions: list[Division]) -> tuple[list[Team], list[Match], set[int]]:
     """Собирает команды, списки матчей и детали матчей по всем дивизионам."""
     teams: list[Team] = []
     matches: list[Match] = []
+    successful: set[int] = set()
 
     async def process_division(division: Division) -> None:
         teams_html = await fetch(f"{division.url}/teams")
@@ -323,6 +324,10 @@ async def _gather_with_details(divisions: list[Division]) -> tuple[list[Team], l
             log.warning("Страница дивизиона недоступна: %s", division.name)
             return
         division_matches = parse_matches_list_html(page_html, division.chlhl_id)
+        if not division_matches:
+            log.warning("Список матчей пуст или не распознан: %s", division.name)
+            return
+        successful.add(division.chlhl_id)
 
         await asyncio.gather(*[
             _enrich_match_details(m) for m in division_matches
@@ -330,7 +335,7 @@ async def _gather_with_details(divisions: list[Division]) -> tuple[list[Team], l
         matches.extend(division_matches)
 
     await asyncio.gather(*[process_division(d) for d in divisions])
-    return teams, matches
+    return teams, matches, successful
 
 
 async def _enrich_match_details(match: Match) -> None:
@@ -349,7 +354,7 @@ async def _enrich_match_details(match: Match) -> None:
                     match.chlhl_id, match.team1_name, match.team2_name, details)
 
 
-async def run_scraper() -> tuple[list[Division], list[Team], list[Match]]:
+async def run_scraper(with_status: bool = False):
     """Полный цикл сбора: дивизионы → команды → матчи → детали матчей.
 
     Недоступность отдельных страниц не обнуляет весь сбор. Возвращает
@@ -358,16 +363,16 @@ async def run_scraper() -> tuple[list[Division], list[Team], list[Match]]:
     main_html = await fetch(BASE_URL + "/")
     if not main_html:
         log.error("Главная страница chlhl.ru недоступна — обновление пропущено")
-        return [], [], []
+        return ([], [], [], set()) if with_status else ([], [], [])
     divisions = parse_divisions(main_html)
     if not divisions:
         log.warning("Дивизионы не найдены на главной странице")
-        return [], [], []
+        return ([], [], [], set()) if with_status else ([], [], [])
 
-    teams, matches = await _gather_with_details(divisions)
+    teams, matches, successful = await _gather_with_details(divisions)
     log.info("Собрано: дивизионов %s, команд %s, матчей %s",
              len(divisions), len(teams), len(matches))
-    return divisions, teams, matches
+    return (divisions, teams, matches, successful) if with_status else (divisions, teams, matches)
 
 
 if __name__ == "__main__":
