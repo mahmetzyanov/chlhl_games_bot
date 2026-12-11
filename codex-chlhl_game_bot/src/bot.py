@@ -998,6 +998,18 @@ def setup_logging() -> None:
 
 # =================================================================== запуск
 
+def create_scheduler(bot: Bot) -> AsyncIOScheduler:
+    """Планирование сбора по местному часу и обработки очереди."""
+    scheduler = AsyncIOScheduler(timezone=TIMEZONE)
+    scheduler.add_job(
+        functools.partial(update_data_with_notify, bot), "cron", id="hourly_update",
+        minute=0, timezone=TIMEZONE, max_instances=1, coalesce=True,
+        misfire_grace_time=300)
+    scheduler.add_job(deliver_pending, "interval", id="notifications",
+                      seconds=60, args=(bot,), max_instances=1, coalesce=True)
+    return scheduler
+
+
 async def main(token: str) -> None:
     global _last_success, _refresh_state
     set_conn(await db.connect())
@@ -1006,11 +1018,7 @@ async def main(token: str) -> None:
     initial_update = asyncio.create_task(update_data())
 
     bot = Bot(token=token)
-    scheduler = AsyncIOScheduler(timezone=TIMEZONE)
-    scheduler.add_job(
-        functools.partial(update_data_with_notify, bot), "cron",
-        minute=0, timezone=TIMEZONE, max_instances=1)
-    scheduler.add_job(deliver_pending, "interval", seconds=60, args=(bot,), max_instances=1)
+    scheduler = create_scheduler(bot)
     scheduler.start()
     delivery_task = asyncio.create_task(deliver_pending(bot))
 

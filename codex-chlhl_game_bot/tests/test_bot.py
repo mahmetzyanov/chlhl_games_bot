@@ -382,3 +382,54 @@ async def test_matches_show_loading_and_stale_status(monkeypatch):
     monkeypatch.setattr(bot, '_last_success', '2026-12-11T00:00:00+00:00')
     await bot.show_matches(callback, [make_match_row()], False, 'future_by_div')
     assert 'сохранённые данные' in message.text and '2026-12-11' in message.text
+
+
+def test_hourly_scheduler_runs_at_start_of_every_local_hour():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    scheduler = bot.create_scheduler(object())
+    job = scheduler.get_job('hourly_update')
+    zone = ZoneInfo('Asia/Yekaterinburg')
+    previous = None
+    now = datetime(2026, 12, 31, 23, 59, 59, tzinfo=zone)
+    first = job.trigger.get_next_fire_time(previous, now)
+    assert first == datetime(2027, 1, 1, 0, 0, tzinfo=zone)
+    previous = first
+    for hour in range(1, 24):
+        following = job.trigger.get_next_fire_time(previous, previous)
+        assert following == datetime(2027, 1, 1, hour, 0, tzinfo=zone)
+        previous = following
+    assert job.max_instances == 1 and job.coalesce is True
+    assert job.misfire_grace_time == 300
+
+
+async def test_overlapping_updates_are_skipped(monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+    async def slow_scrape(with_status=False):
+        calls.append(True)
+        started.set()
+        await release.wait()
+        return [], [], [], set()
+    monkeypatch.setattr(bot.scraper, 'run_scraper', slow_scrape)
+    monkeypatch.setattr(bot, '_refresh_state', 'loading')
+    first = asyncio.create_task(bot.update_data())
+    try:
+        await started.wait()
+        await bot.update_data(bot=object())
+        assert len(calls) == 1
+    finally:
+        release.set()
+        await first
+
+
+async def test_hourly_job_invokes_update_with_notifications(monkeypatch):
+    calls = []
+    async def update(fake_bot=None):
+        calls.append(fake_bot)
+    monkeypatch.setattr(bot, 'update_data', update)
+    instance = object()
+    scheduler = bot.create_scheduler(instance)
+    await scheduler.get_job('hourly_update').func()
+    assert calls == [instance]

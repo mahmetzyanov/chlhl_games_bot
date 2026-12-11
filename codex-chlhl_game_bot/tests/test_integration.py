@@ -195,3 +195,41 @@ async def test_long_notification_is_delivered_without_losing_text(tmp_path, monk
         assert (await (await conn.execute('SELECT status FROM notification_deliveries')).fetchone())[0] == 'sent'
     finally:
         await conn.close()
+
+
+async def test_partial_initial_fetch_then_recovery_avoids_backlog_notifications(tmp_path, monkeypatch):
+    import bot
+    path = tmp_path / 'recovery.db'
+    original_connect = db.connect
+    conn = await original_connect(path)
+    division = scraper.Division('Лига', 'https://test/one', 1067194)
+    try:
+        await db.save_divisions(conn, [division.__dict__])
+        await db.set_subscription(conn, 123, 'division', division.chlhl_id, True)
+        state = {'page': fixture('division.html') + '<div class="blk-tprofile__mo-item">без ссылки</div>'}
+        async def fetch(url):
+            if url.endswith('/teams'): return fixture('teams.html')
+            if '/match/' in url: return fixture('match.html')
+            return state['page']
+        async def collect(with_status=False):
+            teams, matches, successful = await scraper._gather_with_details([division])
+            return [division], teams, matches, successful
+        async def open_test_db(): return await original_connect(path)
+        monkeypatch.setattr(scraper, 'fetch', fetch)
+        monkeypatch.setattr(scraper, 'run_scraper', collect)
+        monkeypatch.setattr(db, 'connect', open_test_db)
+        monkeypatch.setattr(bot, '_refresh_state', 'loading')
+        monkeypatch.setattr(bot, '_last_success', None)
+        await bot.update_data(bot=object())
+        assert not await (await conn.execute('SELECT * FROM sync_state')).fetchall()
+        assert not await (await conn.execute('SELECT * FROM matches')).fetchall()
+        state['page'] = fixture('division.html')
+        await bot.update_data(bot=object())
+        assert (await (await conn.execute('SELECT COUNT(*) FROM matches')).fetchone())[0] == 4
+        assert not await (await conn.execute('SELECT * FROM notification_deliveries')).fetchall()
+        state['page'] += fixture('division.html').replace('5975999', '8888888')
+        await bot.update_data(bot=object())
+        rows = await (await conn.execute('SELECT user_id, match_source_id FROM notification_deliveries')).fetchall()
+        assert [(r['user_id'], r['match_source_id']) for r in rows] == [(123, 8888888)]
+    finally:
+        await conn.close()

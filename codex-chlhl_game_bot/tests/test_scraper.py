@@ -178,3 +178,67 @@ def test_retry_after_seconds():
     assert scraper.retry_after_seconds('120') == 120
     assert scraper.retry_after_seconds('invalid') is None
     assert scraper.retry_after_seconds(None) is None
+
+
+def test_match_details_preserve_team_sides_when_link_is_missing():
+    first_missing = '''<a class="blk-matchheader__team-link" href="/team">A</a>
+        <a class="blk-matchheader__team-link" href="/?team_id=22">B</a>'''
+    details = scraper.parse_match_details_html(first_missing)
+    assert details['team1_id'] is None and details['team2_id'] == 22
+    single = '<a class="blk-matchheader__team-link" href="/?team_id=22">B</a>'
+    details = scraper.parse_match_details_html(single)
+    assert details['team1_id'] is None and details['team2_id'] is None
+
+
+async def test_partial_match_list_does_not_mark_division_complete(monkeypatch):
+    division = scraper.Division('Лига', 'https://test/one', 1)
+    partial = fixture('division.html') + '<div class="blk-tprofile__mo-item">без ссылки</div>'
+    async def fetch(url):
+        if url.endswith('/teams'):
+            return fixture('teams.html')
+        return partial
+    monkeypatch.setattr(scraper, 'fetch', fetch)
+    teams, matches, successful = await scraper._gather_with_details([division])
+    assert teams and not matches and not successful
+
+
+async def test_partial_score_or_team_name_prevents_division_completion(monkeypatch):
+    division = scraper.Division('Лига', 'https://test/one', 1)
+    original = fixture('division.html')
+    variants = [original.replace('>5</td>', '>?</td>', 1),
+                original.replace('<div class="blk-tprofile__mo-team">Урал</div>', '', 1)]
+    assert all(value != original for value in variants)
+    for page in variants:
+        async def fetch(url):
+            return fixture('teams.html') if url.endswith('/teams') else page
+        monkeypatch.setattr(scraper, 'fetch', fetch)
+        _, matches, successful = await scraper._gather_with_details([division])
+        assert not matches and not successful
+
+
+async def test_fetch_respects_rate_limit_and_stops_on_block(monkeypatch):
+    responses = [(429, {'Retry-After': '4'}, 'limited'), (200, {}, 'ok')]
+    calls = []
+    delays = []
+    class Response:
+        def __init__(self, status, headers, body):
+            self.status, self.headers, self.body = status, headers, body
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def text(self): return self.body
+    class Session:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        def get(self, url):
+            calls.append(url)
+            return Response(*responses.pop(0))
+    async def sleep(seconds): delays.append(seconds)
+    monkeypatch.setattr(scraper.aiohttp, 'ClientSession', Session)
+    monkeypatch.setattr(scraper.asyncio, 'sleep', sleep)
+    assert await scraper.fetch('https://test/site') == 'ok'
+    assert len(calls) == 2 and 4 in delays
+    responses[:] = [(468, {}, 'blocked')]
+    calls.clear()
+    assert await scraper.fetch('https://test/site') is None
+    assert len(calls) == 1

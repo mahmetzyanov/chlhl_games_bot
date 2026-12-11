@@ -201,9 +201,11 @@ def parse_matches_list_html(page_html: str, division_chlhl_id: int,
     for item in soup.select("div.blk-tprofile__mo-item"):
         link = item.select_one("a.blk-tprofile__mo-link")
         if link is None:
+            log.warning("Пропущен матч без ссылки в дивизионе %s", division_chlhl_id)
             continue
         id_match = re.search(r"/match/(\d+)", link.get("href") or "")
         if not id_match:
+            log.warning("Пропущен матч без идентификатора в дивизионе %s", division_chlhl_id)
             continue
         chlhl_id = int(id_match.group(1))
         if chlhl_id in seen:
@@ -282,15 +284,13 @@ def parse_match_details_html(page_html: str) -> dict:
             else:
                 result["stadium"] = title
 
-    team_ids: list[int] = []
-    for link in soup.select("a.blk-matchheader__team-link"):
-        match = re.search(r"team_id=(\d+)", link.get("href") or "")
-        if match and int(match.group(1)) not in team_ids:
-            team_ids.append(int(match.group(1)))
-    if team_ids:
-        result["team1_id"] = team_ids[0]
-        if len(team_ids) > 1:
-            result["team2_id"] = team_ids[1]
+    links = soup.select("a.blk-matchheader__team-link")
+    # При единственной ссылке её позиция неизвестна — не угадываем сторону.
+    if len(links) >= 2:
+        for index, link in enumerate(links[:2], start=1):
+            match = re.search(r"team_id=(\d+)", link.get("href") or "")
+            if match:
+                result[f"team{index}_id"] = int(match.group(1))
     return result
 
 
@@ -373,6 +373,15 @@ async def _gather_with_details(divisions: list[Division]) -> tuple[list[Team], l
         division_matches = parse_matches_list_html(page_html, division.chlhl_id)
         if not division_matches:
             log.warning("Список матчей пуст или не распознан: %s", division.name)
+            return
+        items = BeautifulSoup(page_html, "lxml").select("div.blk-tprofile__mo-item")
+        missing_id = any(not item.select_one("a.blk-tprofile__mo-link[href*='/match/']") or
+                         not re.search(r"/match/\d+", item.select_one("a.blk-tprofile__mo-link").get("href", ""))
+                         for item in items)
+        incomplete = any(m.status == "unknown" or not m.team1_name or not m.team2_name
+                         for m in division_matches)
+        if missing_id or incomplete:
+            log.warning("Неполный список матчей дивизиона %s — обновление пропущено", division.name)
             return
         successful.add(division.chlhl_id)
 
