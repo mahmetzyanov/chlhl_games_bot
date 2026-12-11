@@ -16,7 +16,7 @@
 
 ## Технологии
 
-Python 3.11, aiogram 3 (async), aiosqlite (SQLite в `data/`), beautifulsoup4 +
+Python 3.12, aiogram 3 (async), aiosqlite (SQLite в `data/`), beautifulsoup4 +
 lxml (парсинг), aiohttp, apscheduler, python-dotenv. Управление зависимостями —
 `uv`.
 

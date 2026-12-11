@@ -2,7 +2,7 @@
 name = "chlhl-games-bot"
 version = "1.0.0"
 description = "Telegram-бот Челябинской любительской хоккейной лиги (chlhl.ru)"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "aiogram>=3.4",
     "aiohttp>=3.9",
