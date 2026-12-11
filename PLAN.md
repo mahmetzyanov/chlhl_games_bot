@@ -31,7 +31,7 @@
 
 ## 4. Архитектура и конвенции
 
-- Python ≥ 3.11 (закреплён 3.11), менеджер `uv`, зависимости в `pyproject.toml` + `uv.lock`.
+- Python ≥ 3.12 (закреплён 3.12), менеджер `uv`, зависимости в `pyproject.toml` + `uv.lock`.
 - Весь код асинхронный; блокирующих вызовов в event loop нет.
 - Скрапер: чистые функции разбора HTML (`parse_divisions`, `parse_teams_html`, `parse_matches_list_html`, `parse_match_details_html`, `normalize_date`) + тонкие async-обёртки с `fetch`.
 - БД: SQLite `data/chlhl_bot.db`, папка создаётся в `init_db`; даты в ISO `YYYY-MM-DD`; время событий — UTC ISO.
