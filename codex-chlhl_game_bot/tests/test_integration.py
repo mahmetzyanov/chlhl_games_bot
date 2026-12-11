@@ -217,6 +217,8 @@ async def test_partial_initial_fetch_then_recovery_avoids_backlog_notifications(
         async def open_test_db(): return await original_connect(path)
         monkeypatch.setattr(scraper, 'fetch', fetch)
         monkeypatch.setattr(scraper, 'run_scraper', collect)
+        async def no_standings(divisions): return {}
+        monkeypatch.setattr(scraper, 'fetch_standings', no_standings)
         monkeypatch.setattr(db, 'connect', open_test_db)
         monkeypatch.setattr(bot, '_refresh_state', 'loading')
         monkeypatch.setattr(bot, '_last_success', None)
@@ -231,5 +233,62 @@ async def test_partial_initial_fetch_then_recovery_avoids_backlog_notifications(
         await bot.update_data(bot=object())
         rows = await (await conn.execute('SELECT user_id, match_source_id FROM notification_deliveries')).fetchall()
         assert [(r['user_id'], r['match_source_id']) for r in rows] == [(123, 8888888)]
+    finally:
+        await conn.close()
+
+
+async def test_hourly_update_saves_standings_and_preserves_on_failure(tmp_path, monkeypatch):
+    import bot
+    path = tmp_path / 'standings-pipeline.db'
+    original_connect = db.connect
+    conn = await original_connect(path)
+    division = scraper.Division('Лига', 'https://test/one', 1067194)
+    state = {'ok': True}
+    try:
+        async def collect(with_status=False): return [division], [], [], {division.chlhl_id}
+        async def tables(divisions):
+            return {division.chlhl_id: scraper.parse_standings_html(fixture('standings.html'))} if state['ok'] else {}
+        async def open_test_db(): return await original_connect(path)
+        monkeypatch.setattr(scraper, 'run_scraper', collect)
+        monkeypatch.setattr(scraper, 'fetch_standings', tables)
+        monkeypatch.setattr(db, 'connect', open_test_db)
+        monkeypatch.setattr(bot, '_refresh_state', 'loading')
+        monkeypatch.setattr(bot, '_last_success', None)
+        await bot.update_data()
+        stored_division = await db.get_division_by_chlhl_id(conn, division.chlhl_id)
+        first = await db.get_standings(conn, stored_division['id'])
+        assert len(first) == 2 and first[0]['points'] == 13
+        state['ok'] = False
+        await bot.update_data(bot=object())
+        second = await db.get_standings(conn, stored_division['id'])
+        assert [(r['team_name'], r['updated_at']) for r in first] == [(r['team_name'], r['updated_at']) for r in second]
+    finally:
+        await conn.close()
+
+
+async def test_truncated_standings_do_not_replace_previous_table(tmp_path, monkeypatch):
+    import bot
+    from dataclasses import replace
+    path = tmp_path / 'truncated-standings.db'
+    original_connect = db.connect
+    conn = await original_connect(path)
+    division = scraper.Division('Лига', 'https://test/one', 1067194)
+    try:
+        await db.save_divisions(conn, [division.__dict__])
+        original = scraper.parse_standings_html(fixture('standings.html'))
+        await db.save_standings(conn, division.chlhl_id, [r.__dict__ for r in original])
+        roster = [scraper.Team(101, 'Команда А', division.chlhl_id),
+                  scraper.Team(102, 'Команда Б', division.chlhl_id)]
+        async def collect(with_status=False): return [division], roster, [], {division.chlhl_id}
+        async def tables(divisions): return {division.chlhl_id: [replace(original[0], points=999)]}
+        async def open_test_db(): return await original_connect(path)
+        monkeypatch.setattr(scraper, 'run_scraper', collect)
+        monkeypatch.setattr(scraper, 'fetch_standings', tables)
+        monkeypatch.setattr(db, 'connect', open_test_db)
+        monkeypatch.setattr(bot, '_refresh_state', 'loading')
+        monkeypatch.setattr(bot, '_last_success', None)
+        await bot.update_data()
+        saved = await db.get_standings(conn, 1)
+        assert len(saved) == 2 and saved[0]['points'] == 13
     finally:
         await conn.close()

@@ -61,6 +61,20 @@ class Team:
     division_chlhl_id: int
 
 
+@dataclass(frozen=True)
+class Standing:
+    position: int
+    team_id: int
+    team_name: str
+    games: int
+    wins: int
+    draws: int
+    losses: int
+    goals_for: int
+    goals_against: int
+    points: int
+
+
 @dataclass
 class Match:
     chlhl_id: int
@@ -183,6 +197,75 @@ def parse_teams_html(page_html: str, division_chlhl_id: int) -> list[Team]:
         out.append(Team(chlhl_id=int(match.group(1)), name=name,
                         division_chlhl_id=division_chlhl_id))
     return out
+
+
+def parse_standings_html(page_html: str) -> Optional[list[Standing]]:
+    """Полная таблица турнира; неполный разбор не заменяет сохранённые данные."""
+    soup = BeautifulSoup(page_html, "lxml")
+    tables = soup.select("table.table--table")
+    if len(tables) != 1:
+        log.warning("Турнирная таблица отсутствует или неоднозначна")
+        return None
+    rows = tables[0].select("tr.table__row")
+    if not rows:
+        return None
+    team_rows = [row for row in tables[0].select('tr') if row.select_one('td.table__cell--team')]
+    if len(team_rows) != len(rows):
+        log.warning("В турнирной таблице обнаружены нераспознанные строки команд")
+        return None
+    result = []
+    seen = set()
+    try:
+        for row in rows:
+            def cell(name: str):
+                element = row.select_one(f"td.table__cell--{name}")
+                if element is None:
+                    raise ValueError(f"нет поля {name}")
+                return element
+
+            team_cell = cell("team")
+            link = team_cell.select_one("a[href]")
+            match = re.search(r"[?&]team_id=(\d+)(?:&|$)", link.get("href", "")) if link else None
+            name = clean_text(team_cell.get_text(" ", strip=True))
+            if not match or not name:
+                raise ValueError("нет идентификатора или названия команды")
+            source_id = int(match.group(1))
+            if source_id in seen:
+                raise ValueError("повторяющаяся команда")
+            seen.add(source_id)
+            score = re.fullmatch(r"\s*(\d+)\s*[-:–—]\s*(\d+)\s*",
+                                 cell("goals-scored_goals-missed").get_text(" ", strip=True))
+            if not score:
+                raise ValueError("неверные данные о шайбах")
+            numbers = [int(cell(field).get_text(strip=True)) for field in
+                       ("number", "games-number", "wins", "draws", "losses", "points")]
+            position, games, wins, draws, losses, points = numbers
+            if position < 1 or min(games, wins, draws, losses) < 0:
+                raise ValueError("недопустимые показатели")
+            result.append(Standing(position, source_id, name, games, wins, draws,
+                                   losses, int(score.group(1)), int(score.group(2)), points))
+    except (ValueError, TypeError, AttributeError) as exc:
+        log.warning("Неполная турнирная таблица: %s", exc)
+        return None
+    return result
+
+
+async def fetch_standings(divisions: list[Division]) -> dict[int, list[Standing]]:
+    """Собирает таблицы отдельно, не обнуляя данные при отказе одной страницы."""
+    async def one(division: Division):
+        html = await fetch(f"{division.url.rstrip('/')}/tables")
+        return division.chlhl_id, parse_standings_html(html) if html else None
+
+    results = await asyncio.gather(*(one(d) for d in divisions), return_exceptions=True)
+    parsed = {}
+    for division, result in zip(divisions, results):
+        if isinstance(result, BaseException):
+            log.warning("Не удалось собрать таблицу дивизиона %s: %s", division.name, result)
+        elif result[1] is not None:
+            parsed[result[0]] = result[1]
+        else:
+            log.warning("Турнирная таблица дивизиона %s недоступна или неполна", division.name)
+    return parsed
 
 
 def parse_matches_list_html(page_html: str, division_chlhl_id: int,

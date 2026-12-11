@@ -384,7 +384,7 @@ async def test_migrations_are_serialized_across_processes(tmp_path):
     assert all(process.returncode == 0 for process in processes), [err.decode() for _, err in results]
     conn = await db.connect(path)
     try:
-        assert (await (await conn.execute('PRAGMA user_version')).fetchone())[0] == 5
+        assert (await (await conn.execute('PRAGMA user_version')).fetchone())[0] == 6
         assert not await (await conn.execute('PRAGMA foreign_key_check')).fetchall()
     finally:
         await conn.close()
@@ -444,5 +444,30 @@ async def test_failed_match_transition_rolls_back_original(tmp_path):
             await db.save_matches(conn, [make_match(is_played=True, score1=1, score2=0)])
         assert len(await db.get_upcoming_by_division(conn, 1)) == 1
         assert not await db.get_past_by_division(conn, 1)
+    finally:
+        await conn.close()
+
+
+async def test_standings_replace_atomically_and_persist(tmp_path):
+    import scraper
+    from conftest import fixture
+    path = tmp_path / 'standings.db'
+    conn = await init(path)
+    try:
+        rows = [row.__dict__ for row in scraper.parse_standings_html(fixture('standings.html'))]
+        await db.save_standings(conn, DIV['chlhl_id'], rows)
+        original = await db.get_standings(conn, 1)
+        assert len(original) == 2 and original[0]['team_name'] == 'Команда & А'
+        with pytest.raises(sqlite3.IntegrityError):
+            await db.save_standings(conn, DIV['chlhl_id'], [rows[0], rows[0]])
+        restored = await db.get_standings(conn, 1)
+        assert [(r['team_source_id'], r['updated_at']) for r in restored] == [(r['team_source_id'], r['updated_at']) for r in original]
+        with pytest.raises(ValueError):
+            await db.save_standings(conn, DIV['chlhl_id'], [])
+    finally:
+        await conn.close()
+    conn = await db.connect(path)
+    try:
+        assert len(await db.get_standings(conn, 1)) == 2
     finally:
         await conn.close()

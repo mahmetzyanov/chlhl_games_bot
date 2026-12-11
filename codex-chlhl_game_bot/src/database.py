@@ -293,6 +293,30 @@ async def _connect_initialized(db_path: Path | str) -> aiosqlite.Connection:
                     CHECK(status='finished');
                 PRAGMA user_version=5;
             """)
+        if version < 6:
+            await _execute_script(conn, """
+                CREATE TABLE standings (
+                    division_id INTEGER NOT NULL REFERENCES divisions(id),
+                    team_source_id INTEGER NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    position INTEGER NOT NULL CHECK(position > 0),
+                    team_name TEXT NOT NULL,
+                    games INTEGER NOT NULL CHECK(games >= 0),
+                    wins INTEGER NOT NULL CHECK(wins >= 0),
+                    draws INTEGER NOT NULL CHECK(draws >= 0),
+                    losses INTEGER NOT NULL CHECK(losses >= 0),
+                    goals_for INTEGER NOT NULL CHECK(goals_for >= 0),
+                    goals_against INTEGER NOT NULL CHECK(goals_against >= 0),
+                    points INTEGER NOT NULL,
+                    PRIMARY KEY(division_id, team_source_id),
+                    UNIQUE(division_id, ordinal)
+                );
+                CREATE TABLE standings_state (
+                    division_id INTEGER PRIMARY KEY REFERENCES divisions(id),
+                    updated_at TEXT NOT NULL
+                );
+                PRAGMA user_version=6;
+            """)
         await conn.commit()
 
     except BaseException:
@@ -315,6 +339,40 @@ async def save_divisions(conn: aiosqlite.Connection,
             (d["chlhl_id"], d["name"], d.get("url")),
         )
     await conn.commit()
+
+
+async def save_standings(conn: aiosqlite.Connection, division_source_id: int,
+                         rows: list[dict]) -> None:
+    """Атомарно заменяет полную таблицу одного дивизиона."""
+    if not rows:
+        raise ValueError("Пустая таблица не заменяет сохранённые данные")
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+        division = await get_division_by_chlhl_id(conn, division_source_id)
+        if division is None:
+            raise LookupError(f"Дивизион {division_source_id} не найден")
+        division_id = division['id']
+        await conn.execute("DELETE FROM standings WHERE division_id=?", (division_id,))
+        for ordinal, row in enumerate(rows):
+            await conn.execute("""INSERT INTO standings
+                (division_id,team_source_id,ordinal,position,team_name,games,wins,draws,
+                 losses,goals_for,goals_against,points) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (division_id, row['team_id'], ordinal, row['position'], row['team_name'],
+                 row['games'], row['wins'], row['draws'], row['losses'],
+                 row['goals_for'], row['goals_against'], row['points']))
+        await conn.execute("""INSERT INTO standings_state(division_id,updated_at) VALUES(?,?)
+            ON CONFLICT(division_id) DO UPDATE SET updated_at=excluded.updated_at""",
+            (division_id, utc_now()))
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+
+
+async def get_standings(conn: aiosqlite.Connection, division_id: int) -> list:
+    return await (await conn.execute("""SELECT s.*, state.updated_at FROM standings s
+        JOIN standings_state state ON state.division_id=s.division_id
+        WHERE s.division_id=? ORDER BY s.ordinal""", (division_id,))).fetchall()
 
 
 async def save_teams(conn: aiosqlite.Connection, teams: list[dict]) -> None:

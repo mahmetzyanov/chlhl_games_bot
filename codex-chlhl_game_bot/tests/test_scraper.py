@@ -242,3 +242,26 @@ async def test_fetch_respects_rate_limit_and_stops_on_block(monkeypatch):
     calls.clear()
     assert await scraper.fetch('https://test/site') is None
     assert len(calls) == 1
+
+
+def test_parse_full_standings_and_reject_partial_or_sidebar():
+    html = fixture('standings.html')
+    rows = scraper.parse_standings_html(html)
+    assert len(rows) == 2
+    assert (rows[0].position, rows[0].team_id, rows[0].team_name) == (1, 101, 'Команда & А')
+    assert (rows[0].games, rows[0].wins, rows[0].draws, rows[0].losses) == (8, 6, 1, 1)
+    assert (rows[0].goals_for, rows[0].goals_against, rows[0].points) == (40, 19, 13)
+    assert rows[1].points == 0
+    assert scraper.parse_standings_html(html.replace('40 - 19', '?')) is None
+    assert scraper.parse_standings_html(html.replace('team_id=102', 'team_id=101')) is None
+    assert scraper.parse_standings_html('<table class="blk-tournamentswidget__content"></table>') is None
+    assert scraper.parse_standings_html('<table class="table table--table"></table>') is None
+
+
+async def test_fetch_standings_isolates_failures(monkeypatch):
+    divisions = [scraper.Division('А', 'https://test/a', 1), scraper.Division('Б', 'https://test/b', 2)]
+    async def fetch(url):
+        return fixture('standings.html') if url.endswith('/a/tables') else None
+    monkeypatch.setattr(scraper, 'fetch', fetch)
+    result = await scraper.fetch_standings(divisions)
+    assert set(result) == {1} and len(result[1]) == 2

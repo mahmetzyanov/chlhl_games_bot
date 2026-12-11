@@ -85,10 +85,10 @@ def test_format_date_iso_non_iso_passthrough():
 
 # ----------------------------------------------------------------- клавиатуры
 
-def test_main_menu_kb_three_sections():
+def test_main_menu_kb_sections():
     kb = main_menu_kb()
     callbacks = [btn.callback_data for row in kb.inline_keyboard for btn in row]
-    assert callbacks == ["menu_future", "menu_past", "menu_subs"]
+    assert callbacks == ["menu_future", "menu_past", "menu_standings", "menu_subs"]
 
 
 def test_section_menu_kb_has_back_and_main_menu():
@@ -433,3 +433,26 @@ async def test_hourly_job_invokes_update_with_notifications(monkeypatch):
     scheduler = bot.create_scheduler(instance)
     await scheduler.get_job('hourly_update').func()
     assert calls == [instance]
+
+
+async def test_standings_screen_pages_and_escapes(monkeypatch):
+    from types import SimpleNamespace
+    division = {'id': 1, 'name': 'Лига <А>'}
+    rows = [{'position': i + 1, 'team_name': f'Команда & {i}', 'games': 8, 'wins': 6,
+             'draws': 1, 'losses': 1, 'goals_for': 40, 'goals_against': 19,
+             'points': 13, 'updated_at': '2026-12-11T12:00:00+00:00'} for i in range(21)]
+    async def get_division(conn, source_id): return division
+    async def get_rows(conn, division_id): return rows
+    monkeypatch.setattr(bot, 'db_conn', lambda: object())
+    monkeypatch.setattr(bot.db, 'get_division_by_chlhl_id', get_division)
+    monkeypatch.setattr(bot.db, 'get_standings', get_rows)
+    class Message:
+        async def edit_text(self, text, **kwargs): self.text, self.keyboard = text, kwargs['reply_markup']
+    msg = Message()
+    callback = SimpleNamespace(message=msg)
+    await bot.show_standings(callback, 7, 1)
+    data = {b.callback_data for line in msg.keyboard.inline_keyboard for b in line}
+    assert 'Лига &lt;А&gt;' in msg.text and 'Команда &amp; 10' in msg.text
+    assert 'И: 8' in msg.text and 'Ш: 40:19' in msg.text and 'О: 13' in msg.text
+    assert '11.12.2026 17:00' in msg.text
+    assert {'standings_page:7:0', 'standings_page:7:2', 'menu_standings', 'menu_main'} <= data

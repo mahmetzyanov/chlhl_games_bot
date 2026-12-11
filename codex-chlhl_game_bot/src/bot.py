@@ -17,7 +17,9 @@ import logging
 import os
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import aiohttp  # noqa: F401 — зависимость скрапера, поддерживает uv-окружение
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -142,6 +144,7 @@ def main_menu_kb() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(InlineKeyboardButton(text="📅 Будущие игры", callback_data="menu_future"))
     builder.row(InlineKeyboardButton(text="🏁 Прошедшие игры", callback_data="menu_past"))
+    builder.row(InlineKeyboardButton(text="🏆 Турнирная таблица", callback_data="menu_standings"))
     builder.row(InlineKeyboardButton(text="🔔 Подписки", callback_data="menu_subs"))
     return builder.as_markup()
 
@@ -269,7 +272,7 @@ async def cmd_start(message: Message) -> None:
     await message.answer(
         "👋 Привет! Это бот Челябинской любительской хоккейной лиги.\n\n"
         "Здесь можно посмотреть будущие и прошедшие игры по дивизионам и "
-        "командам, а также подписаться на обновления.",
+        "командам, турнирную таблицу и подписаться на обновления.",
         reply_markup=main_menu_kb())
 
 
@@ -321,6 +324,9 @@ async def show_division_list(callback: CallbackQuery, mode: str,
             section = "future"
         elif mode.startswith("past"):
             section = "past"
+        elif mode.startswith("standings"):
+            await safe_edit(callback.message, "Данные дивизионов пока недоступны.", main_menu_kb())
+            return
         else:
             section = "subs"
         await safe_edit(callback.message,
@@ -340,10 +346,11 @@ async def cb_list_page(callback: CallbackQuery) -> None:
         page = int(parts[-1])
         if len(parts) == 4 and parts[1] == "d":
             mode = parts[2]
-            if mode not in ("future_div", "past_div", "future_team_div", "past_team_div", "toggle_team_div"):
+            if mode not in ("future_div", "past_div", "future_team_div", "past_team_div", "toggle_team_div", "standings_div"):
                 raise ValueError
             section = "subs" if mode.startswith("toggle") else mode.split("_")[0]
-            await show_division_list(callback, mode, f"menu_{section}", page)
+            back = "menu_main" if section == "standings" else f"menu_{section}"
+            await show_division_list(callback, mode, back, page)
             await callback.answer()
         elif len(parts) == 5 and parts[1] == "t":
             mode, division_id = parts[2], int(parts[3])
@@ -354,6 +361,52 @@ async def cb_list_page(callback: CallbackQuery) -> None:
             raise ValueError
     except (ValueError, TypeError):
         await callback.answer("Страница недоступна", show_alert=True)
+
+
+@router.callback_query(F.data == "menu_standings")
+async def cb_standings_menu(callback: CallbackQuery) -> None:
+    await show_division_list(callback, "standings_div", "menu_main")
+    await callback.answer()
+
+
+async def show_standings(callback: CallbackQuery, division_source_id: int, page: int = 0) -> None:
+    conn = db_conn()
+    division = await db.get_division_by_chlhl_id(conn, division_source_id)
+    if division is None:
+        await safe_edit(callback.message, "Дивизион не найден.", match_list_kb("menu_standings"))
+        return
+    rows = await db.get_standings(conn, division['id'])
+    if not rows:
+        await safe_edit(callback.message, "Турнирная таблица пока недоступна.",
+                        match_list_kb("menu_standings"))
+        return
+    updated = datetime.fromisoformat(rows[0]['updated_at'].replace('Z', '+00:00'))
+    local = updated.astimezone(ZoneInfo(TIMEZONE)).strftime('%d.%m.%Y %H:%M')
+    heading = f"🏆 <b>{esc(division['name'][:200])}</b>\nОбновлено: {local} (Екатеринбург)\n\n"
+    cards = [f"{r['position']}. <b>{esc(r['team_name'])}</b>\n"
+             f"И: {r['games']}  В: {r['wins']}  Н: {r['draws']}  П: {r['losses']}\n"
+             f"Ш: {r['goals_for']}:{r['goals_against']}  О: {r['points']}" for r in rows]
+    available = CHUNK_LIMIT - len(heading.encode('utf-16-le')) // 2
+    pages = match_pages(cards, limit=available)
+    page = max(0, min(page, len(pages) - 1))
+    builder = InlineKeyboardBuilder()
+    add_page_buttons(builder, page, len(pages) * 10, f"standings_page:{division_source_id}")
+    builder.row(*_back_row("menu_standings"), *_main_menu_row())
+    await safe_edit(callback.message, heading + pages[page], builder.as_markup())
+
+
+@router.callback_query(F.data.regexp(r"^standings_div_\d+$"))
+async def cb_standings_division(callback: CallbackQuery) -> None:
+    _, source_id = parse_callback(callback.data)
+    await show_standings(callback, source_id)
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^standings_page:\d+:\d+$"))
+async def cb_standings_page(callback: CallbackQuery) -> None:
+    _, source_id, page = callback.data.split(':')
+    await show_standings(callback, int(source_id), int(page))
+    await callback.answer()
 
 
 async def show_matches(callback: CallbackQuery, rows: list, played: bool,
@@ -896,6 +949,23 @@ async def update_data(bot: Bot | None = None) -> None:
                               "partial" if successful else "failed")
             log.info("Обновление завершено: матчей %s, новых %s",
                      len(matches), len(new_matches))
+            try:
+                tables = await scraper.fetch_standings(divisions)
+                saved_tables = 0
+                for source_id, rows in tables.items():
+                    try:
+                        roster = {team.chlhl_id for team in teams if team.division_chlhl_id == source_id}
+                        if roster and len(rows) < len(roster):
+                            log.warning("Таблица дивизиона %s содержит %s команд из %s — сохранена предыдущая",
+                                        source_id, len(rows), len(roster))
+                            continue
+                        await db.save_standings(conn, source_id, [row.__dict__ for row in rows])
+                        saved_tables += 1
+                    except Exception:
+                        log.exception("Не удалось сохранить таблицу дивизиона %s", source_id)
+                log.info("Обновлены турнирные таблицы: %s из %s", saved_tables, len(divisions))
+            except Exception:
+                log.exception("Не удалось обновить турнирные таблицы")
         except Exception:
             _refresh_state = "failed"
             log.exception("Ошибка обновления данных")
