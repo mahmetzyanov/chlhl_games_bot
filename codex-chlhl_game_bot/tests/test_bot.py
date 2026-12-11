@@ -453,6 +453,7 @@ async def test_standings_screen_pages_and_escapes(monkeypatch):
     await bot.show_standings(callback, 7, 1)
     data = {b.callback_data for line in msg.keyboard.inline_keyboard for b in line}
     assert 'Лига &lt;А&gt;' in msg.text and 'Команда &amp; 10' in msg.text
-    assert 'И: 8' in msg.text and 'Ш: 40:19' in msg.text and 'О: 13' in msg.text
+    assert 'Игр: 8' in msg.text and 'Поб: 6' in msg.text and 'Нич: 1' in msg.text
+    assert 'Пор: 1' in msg.text and 'Шай: 40:19' in msg.text and 'Очк: 13' in msg.text
     assert '11.12.2026 17:00' in msg.text
     assert {'standings_page:7:0', 'standings_page:7:2', 'menu_standings', 'menu_main'} <= data

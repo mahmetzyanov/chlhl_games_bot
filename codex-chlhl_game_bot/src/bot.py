@@ -384,8 +384,8 @@ async def show_standings(callback: CallbackQuery, division_source_id: int, page:
     local = updated.astimezone(ZoneInfo(TIMEZONE)).strftime('%d.%m.%Y %H:%M')
     heading = f"🏆 <b>{esc(division['name'][:200])}</b>\nОбновлено: {local} (Екатеринбург)\n\n"
     cards = [f"{r['position']}. <b>{esc(r['team_name'])}</b>\n"
-             f"И: {r['games']}  В: {r['wins']}  Н: {r['draws']}  П: {r['losses']}\n"
-             f"Ш: {r['goals_for']}:{r['goals_against']}  О: {r['points']}" for r in rows]
+             f"Игр: {r['games']}  Поб: {r['wins']}  Нич: {r['draws']}  Пор: {r['losses']}\n"
+             f"Шай: {r['goals_for']}:{r['goals_against']}  Очк: {r['points']}" for r in rows]
     available = CHUNK_LIMIT - len(heading.encode('utf-16-le')) // 2
     pages = match_pages(cards, limit=available)
     page = max(0, min(page, len(pages) - 1))
