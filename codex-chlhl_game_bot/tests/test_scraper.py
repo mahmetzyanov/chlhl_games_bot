@@ -137,3 +137,44 @@ def test_parse_match_details_missing_fields():
     details = scraper.parse_match_details_html("<html><body></body></html>")
     assert details == {"stadium": None, "address": None,
                        "team1_id": None, "team2_id": None}
+
+
+async def test_partial_division_failure_preserves_successful_results(monkeypatch):
+    divisions = [scraper.Division('one', 'https://test/one', 1), scraper.Division('two', 'https://test/two', 2)]
+    async def fetch(url):
+        if '/one' in url:
+            raise RuntimeError('page failure')
+        if url.endswith('/teams'):
+            return '<html></html>'
+        if '/match/' in url:
+            return None
+        return fixture('division.html')
+    monkeypatch.setattr(scraper, 'fetch', fetch)
+    teams, matches, successful = await scraper._gather_with_details(divisions)
+    assert successful == {2}
+    assert matches and all(m.division_chlhl_id == 2 for m in matches)
+
+
+def test_score_status_distinguishes_scheduled_and_unparseable():
+    match_html = '<div class="blk-tprofile__mo-item"><a class="blk-tprofile__mo-link" href="/match/1"><td class="blk-tprofile__mo-score-cell--goals">{}</td><td class="blk-tprofile__mo-score-cell--goals">{}</td></a></div>'
+    assert scraper.parse_matches_list_html(match_html.format('-', '-'), 1)[0].status == 'scheduled'
+    invalid = scraper.parse_matches_list_html(match_html.format('ошибка', '-'), 1)[0]
+    assert invalid.status == 'unknown' and invalid.score1 is None and invalid.score2 is None
+    assert scraper.parse_matches_list_html(match_html.format('0', '0'), 1)[0].status == 'finished'
+
+
+def test_explicit_year_and_invalid_time_are_not_guessed():
+    assert scraper.normalize_date('22 ОКТ. 2025', '', today=TODAY) == '2025-10-22'
+    assert scraper.normalize_date('31 ФЕВ. 2025', '', today=TODAY) is None
+    html = '''<div class="blk-tprofile__mo-item"><a class="blk-tprofile__mo-link" href="/match/1">
+      <div class="blk-tprofile__mo-date-time">22 ОКТ. 2025 / СР / 29:70</div>
+      <td class="blk-tprofile__mo-score-cell--goals">-</td><td class="blk-tprofile__mo-score-cell--goals">-</td>
+      </a></div>'''
+    match = scraper.parse_matches_list_html(html, 1, today=TODAY)[0]
+    assert match.date == '2025-10-22' and match.time is None
+
+
+def test_retry_after_seconds():
+    assert scraper.retry_after_seconds('120') == 120
+    assert scraper.retry_after_seconds('invalid') is None
+    assert scraper.retry_after_seconds(None) is None

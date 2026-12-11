@@ -53,6 +53,8 @@ router = Router()
 
 # Текущее соединение с БД (одно на процесс, создаётся в main)
 _conn = None
+_refresh_state = "loading"
+_last_success: str | None = None
 
 
 def db_conn():
@@ -85,8 +87,8 @@ def format_date_iso(iso_date: str) -> str:
 def format_match_card(row, played: bool) -> str:
     """Карточка матча в HTML.
 
-    Предстоящий: команды, дата, время, стадион, адрес.
-    Прошедший: команды, счёт, дата, стадион.
+    Обе команды, дивизион, дата, время, стадион и адрес;
+    для прошедшего матча дополнительно показывается счёт.
     """
     if played:
         score1 = row["score1"] if row["score1"] is not None else "-"
@@ -94,16 +96,13 @@ def format_match_card(row, played: bool) -> str:
         header = f"<b>{esc(row['team1_name'])} – {esc(row['team2_name'])}</b> — {score1}:{score2}"
     else:
         header = f"<b>{esc(row['team1_name'])} – {esc(row['team2_name'])}</b>"
-    parts = [header]
-    if row["date"]:
-        day_line = format_date_iso(row["date"])
-        if not played and row["time"]:
-            day_line += f", {esc(row['time'])}"
-        parts.append(day_line)
-    if row["stadium"]:
-        parts.append(f"🏟 {esc(row['stadium'])}")
-    if not played and row["address"]:
-        parts.append(f"📍 {esc(row['address'])}")
+    division = row["division_name"]
+    day = format_date_iso(row["date"]) if row["date"] else "Уточняется"
+    time = esc(row["time"]) if row["time"] else "Уточняется"
+    parts = [header, f"🏆 {esc(division) if division else 'Уточняется'}",
+             f"📅 {day}, {time}",
+             f"🏟 {esc(row['stadium']) if row['stadium'] else 'Уточняется'}",
+             f"📍 {esc(row['address']) if row['address'] else 'Уточняется'}"]
     return "\n".join(parts)
 
 
@@ -131,7 +130,7 @@ def parse_callback(data: str) -> tuple[str, int | None]:
     Возвращает пару вида ``("future_div", 1067194)`` или ``("menu_main", None)``;
     неизвестные шаблоны — ``("", None)``.
     """
-    match = re.match(r"^([a-z_]+)_(\d+)$", data or "")
+    match = re.match(r"^([a-z_]+)_(\d+)(?::d\d+)?$", data or "")
     if match:
         return match.group(1), int(match.group(2))
     return (data or ""), None
@@ -176,14 +175,26 @@ def section_menu_kb(section: str, back_to: str = "menu_main") -> InlineKeyboardM
 
 
 def list_kb(mode: str, ids_names: list[tuple[int, str]],
-            back_to: str) -> InlineKeyboardMarkup:
+            back_to: str, page: int = 0, page_key: str | None = None,
+            division_context: int | None = None) -> InlineKeyboardMarkup:
     """Список дивизионов/команд кнопками + Назад + Главное меню.
 
     ``mode`` — префикс callback_data: ``future_div``, ``toggle_team_div`` и т.п.
     """
     builder = InlineKeyboardBuilder()
-    for chlhl_id, name in ids_names:
-        builder.row(InlineKeyboardButton(text=name, callback_data=f"{mode}_{chlhl_id}"))
+    pages = max(1, (len(ids_names) + 9) // 10)
+    page = max(0, min(page, pages - 1))
+    for chlhl_id, name in ids_names[page * 10:(page + 1) * 10]:
+        suffix = f":d{division_context}" if division_context is not None else ""
+        builder.row(InlineKeyboardButton(text=name[:64], callback_data=f"{mode}_{chlhl_id}{suffix}"))
+    if page_key:
+        navigation = []
+        if page:
+            navigation.append(InlineKeyboardButton(text="⬅️", callback_data=f"listpage:{page_key}:{page-1}"))
+        if page + 1 < pages:
+            navigation.append(InlineKeyboardButton(text="➡️", callback_data=f"listpage:{page_key}:{page+1}"))
+        if navigation:
+            builder.row(*navigation)
     builder.row(*_back_row(back_to), *_main_menu_row())
     return builder.as_markup()
 
@@ -302,7 +313,7 @@ async def cb_mode_menu(callback: CallbackQuery) -> None:
 
 
 async def show_division_list(callback: CallbackQuery, mode: str,
-                             back_to: str) -> None:
+                             back_to: str, page: int = 0) -> None:
     conn = db_conn()
     divisions = await db.get_divisions(conn)
     if not divisions:
@@ -313,24 +324,57 @@ async def show_division_list(callback: CallbackQuery, mode: str,
         else:
             section = "subs"
         await safe_edit(callback.message,
-                        "Дивизионы ещё не загружены — попробуй позже.",
+                        "Данные обновляются, попробуйте позже." if _refresh_state == "loading"
+                        else "Данные пока недоступны — попробуйте позже.",
                         section_menu_kb(section))
         return
     await safe_edit(
         callback.message, "Выбери дивизион:",
-        list_kb(mode, [(d["chlhl_id"], d["name"]) for d in divisions], back_to))
+        list_kb(mode, [(d["chlhl_id"], d["name"]) for d in divisions], back_to, page, f"d:{mode}"))
+
+
+@router.callback_query(F.data.startswith("listpage:"))
+async def cb_list_page(callback: CallbackQuery) -> None:
+    parts = callback.data.split(":")
+    try:
+        page = int(parts[-1])
+        if len(parts) == 4 and parts[1] == "d":
+            mode = parts[2]
+            if mode not in ("future_div", "past_div", "future_team_div", "past_team_div", "toggle_team_div"):
+                raise ValueError
+            section = "subs" if mode.startswith("toggle") else mode.split("_")[0]
+            await show_division_list(callback, mode, f"menu_{section}", page)
+            await callback.answer()
+        elif len(parts) == 5 and parts[1] == "t":
+            mode, division_id = parts[2], int(parts[3])
+            if mode not in ("future_team_div", "past_team_div"):
+                raise ValueError
+            await show_team_list(callback, mode, division_id, page)
+        else:
+            raise ValueError
+    except (ValueError, TypeError):
+        await callback.answer("Страница недоступна", show_alert=True)
 
 
 async def show_matches(callback: CallbackQuery, rows: list, played: bool,
                        back_to: str, page: int = 0, origin: str | None = None) -> None:
     origin = origin or callback.data
-    pages = max(1, (len(rows) + 9) // 10)
+    cards = [format_match_card(row, played) for row in rows]
+    contents = match_pages(cards)
+    if not contents:
+        contents = (["Данные обновляются, попробуйте позже."] if _refresh_state == "loading"
+                    else ["Нет прошедших игр" if played else "Нет предстоящих игр"])
+    pages = len(contents)
     page = min(max(0, page), pages - 1)
-    cards = [format_match_card(row, played) for row in rows[page * 10:(page + 1) * 10]]
-    text = "\n\n".join(cards) if cards else ("Нет прошедших игр" if played else "Нет предстоящих игр")
-    # При длинных карточках показываем безопасный текст без разрыва HTML-сущностей.
-    if len(text) > 4000:
-        text = esc("\n\n".join(re.sub(r'<[^>]+>', '', card) for card in cards)[:1900])
+    text = contents[page]
+    if _refresh_state in ("failed", "partial"):
+        updated = esc(_last_success) if _last_success else "нет успешных обновлений"
+        notice = f"⚠️ Показаны сохранённые данные. Последнее успешное обновление: {updated} (UTC).\n\n"
+        # Уведомление передаём отдельным сообщением, если оно не помещается на странице.
+        if len((notice + text).encode("utf-16-le")) // 2 <= CHUNK_LIMIT:
+            text = notice + text
+        else:
+            await callback.message.answer(notice, parse_mode="HTML")
     builder = InlineKeyboardBuilder()
     buttons = []
     if page:
@@ -343,10 +387,52 @@ async def show_matches(callback: CallbackQuery, rows: list, played: bool,
     await safe_edit(callback.message, text, builder.as_markup())
 
 
+def match_pages(cards: list[str], limit: int = CHUNK_LIMIT) -> list[str]:
+    """Страницы до десяти карточек без потери текста и разрыва HTML."""
+    pages: list[str] = []
+    current: list[str] = []
+
+    def size(text: str) -> int:
+        # Telegram использует UTF-16 для сущностей; считаем с запасом даже emoji.
+        return len(text.encode("utf-16-le")) // 2
+
+    def flush() -> None:
+        if current:
+            pages.append("\n\n".join(current))
+            current.clear()
+
+    for card in cards:
+        if size(card) > limit:
+            flush()
+            # Убираем только созданную нами разметку и возвращаем исходный текст.
+            # Затем экранируем каждый символ отдельно, чтобы не разрывать сущности.
+            raw = html.unescape(re.sub(r"</?b>", "", card))
+            part = ""
+            part_size = 0
+            for char in raw:
+                encoded = html.escape(char, quote=False)
+                encoded_size = size(encoded)
+                if part_size + encoded_size > limit:
+                    pages.append(part)
+                    part = ""
+                    part_size = 0
+                part += encoded
+                part_size += encoded_size
+            if part:
+                pages.append(part)
+            continue
+        candidate = "\n\n".join([*current, card])
+        if current and (size(candidate) > limit or len(current) == 10):
+            flush()
+        current.append(card)
+    flush()
+    return pages
+
+
 @router.callback_query(F.data.startswith("page:"))
 async def cb_match_page(callback: CallbackQuery) -> None:
     try:
-        _, origin, page_str = callback.data.split(":")
+        origin, page_str = callback.data[len("page:"):].rsplit(":", 1)
         page = int(page_str)
         mode, source_id = parse_callback(origin)
         if mode not in ("future_div", "past_div", "future_team", "past_team") or source_id is None:
@@ -364,7 +450,9 @@ async def cb_match_page(callback: CallbackQuery) -> None:
             if not team:
                 raise ValueError
             rows = await (db.get_past_by_team(conn, source_id, limit=-1) if played else db.get_upcoming_by_team(conn, source_id))
-            back = f"{'past' if played else 'future'}_team_div_{team['division_chlhl_id']}"
+            context = re.search(r":d(\d+)$", origin)
+            division_id = int(context.group(1)) if context else team['division_chlhl_id']
+            back = f"{'past' if played else 'future'}_team_div_{division_id}"
         await show_matches(callback, rows, played, back, page, origin)
         await callback.answer()
     except (ValueError, TypeError):
@@ -402,7 +490,7 @@ async def cb_past_div(callback: CallbackQuery) -> None:
 
 
 async def show_team_list(callback: CallbackQuery, mode: str,
-                         division_chlhl_id: int) -> None:
+                         division_chlhl_id: int, page: int = 0) -> None:
     """Список команд дивизиона; ``mode`` задаёт префикс callback_data."""
     conn = db_conn()
     division = await db.get_division_by_chlhl_id(conn, division_chlhl_id)
@@ -428,7 +516,9 @@ async def show_team_list(callback: CallbackQuery, mode: str,
         callback.message, f"Дивизион «{esc(division['name'])}». Выбери команду:",
         list_kb(f"{mode.split('_')[0]}_team",
                 [(t["chlhl_id"], t["name"]) for t in teams],
-                back_to=f"{mode}_{division_chlhl_id}"))
+                back_to=f"{mode.split('_')[0]}_by_team", page=page,
+                page_key=f"t:{mode}:{division_chlhl_id}",
+                division_context=division_chlhl_id))
     await callback.answer()
 
 
@@ -447,10 +537,10 @@ async def cb_past_team_div(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.regexp(r"^toggle_team_div_(\d+)$"))
 async def cb_toggle_team_div(callback: CallbackQuery) -> None:
     _, division_chlhl_id = parse_callback(callback.data)
-    await show_team_list(callback, "toggle_team_div", division_chlhl_id)
+    await show_subs_teams(callback, division_chlhl_id)
 
 
-@router.callback_query(F.data.regexp(r"^future_team_(\d+)$"))
+@router.callback_query(F.data.regexp(r"^future_team_(\d+)(?::d\d+)?$"))
 async def cb_future_team(callback: CallbackQuery) -> None:
     _, team_chlhl_id = parse_callback(callback.data)
     conn = db_conn()
@@ -461,13 +551,15 @@ async def cb_future_team(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     rows = await db.get_upcoming_by_team(conn, team_chlhl_id)
+    context = re.search(r":d(\d+)$", callback.data)
+    division_id = int(context.group(1)) if context else team['division_chlhl_id']
     await show_matches(
         callback, rows, played=False,
-        back_to=f"future_team_div_{team['division_chlhl_id']}")
+        back_to=f"future_team_div_{division_id}")
     await callback.answer()
 
 
-@router.callback_query(F.data.regexp(r"^past_team_(\d+)$"))
+@router.callback_query(F.data.regexp(r"^past_team_(\d+)(?::d\d+)?$"))
 async def cb_past_team(callback: CallbackQuery) -> None:
     _, team_chlhl_id = parse_callback(callback.data)
     conn = db_conn()
@@ -478,15 +570,41 @@ async def cb_past_team(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     rows = await db.get_past_by_team(conn, team_chlhl_id, limit=-1)
+    context = re.search(r":d(\d+)$", callback.data)
+    division_id = int(context.group(1)) if context else team['division_chlhl_id']
     await show_matches(
         callback, rows, played=True,
-        back_to=f"past_team_div_{team['division_chlhl_id']}")
+        back_to=f"past_team_div_{division_id}")
     await callback.answer()
 
 
 # --------------------------------------------------------------- подписки
 
-async def show_subs_divisions(callback: CallbackQuery) -> None:
+def add_page_buttons(builder, page: int, count: int, prefix: str) -> None:
+    buttons = []
+    if page > 0:
+        buttons.append(InlineKeyboardButton(text="⬅️", callback_data=f"{prefix}:{page - 1}"))
+    if (page + 1) * 10 < count:
+        buttons.append(InlineKeyboardButton(text="➡️", callback_data=f"{prefix}:{page + 1}"))
+    if buttons:
+        builder.row(*buttons)
+
+
+@router.callback_query(F.data.startswith("subpage:"))
+async def cb_subscription_page(callback: CallbackQuery) -> None:
+    parts = callback.data.split(":")
+    try:
+        if len(parts) == 3 and parts[1] == "d":
+            await show_subs_divisions(callback, page=int(parts[2]))
+        elif len(parts) == 4 and parts[1] == "t":
+            await show_subs_teams(callback, int(parts[2]), page=int(parts[3]))
+        else:
+            raise ValueError
+    except (ValueError, TypeError):
+        await callback.answer("Страница недоступна", show_alert=True)
+
+
+async def show_subs_divisions(callback: CallbackQuery, *, answer: bool = True, page: int = 0) -> None:
     """Список дивизионов с отметкой текущего состояния подписки."""
     conn = db_conn()
     subs = {s["chlhl_id"] for s in
@@ -496,17 +614,21 @@ async def show_subs_divisions(callback: CallbackQuery) -> None:
     if not divisions:
         await safe_edit(callback.message, "Дивизионы ещё не загружены.",
                         section_menu_kb("subs"))
-        await callback.answer()
+        if answer:
+            await callback.answer()
         return
     builder = InlineKeyboardBuilder()
-    for d in divisions:
+    page = max(0, min(page, (len(divisions) - 1) // 10))
+    for d in divisions[page * 10:(page + 1) * 10]:
         mark = "✅ " if d["chlhl_id"] in subs else ""
         builder.row(InlineKeyboardButton(
-            text=f"{mark}{d['name']}", callback_data=f"toggle_div_{d['chlhl_id']}"))
+            text=f"{mark}{d['name']}", callback_data=f"set_div_{d['chlhl_id']}_{0 if d['chlhl_id'] in subs else 1}"))
+    add_page_buttons(builder, page, len(divisions), "subpage:d")
     builder.row(*_back_row("menu_subs"), *_main_menu_row())
     await safe_edit(callback.message, "Выбери дивизион (✅ — подписка активна):",
                     builder.as_markup())
-    await callback.answer()
+    if answer:
+        await callback.answer()
 
 
 @router.callback_query(F.data == "subs_div")
@@ -520,13 +642,14 @@ async def cb_subs_team(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-async def show_subs_teams(callback: CallbackQuery, division_chlhl_id: int) -> None:
+async def show_subs_teams(callback: CallbackQuery, division_chlhl_id: int, *, answer: bool = True, page: int = 0) -> None:
     conn = db_conn()
     division = await db.get_division_by_chlhl_id(conn, division_chlhl_id)
     if division is None:
         await safe_edit(callback.message, "Дивизион не найден.",
                         section_menu_kb("subs"))
-        await callback.answer()
+        if answer:
+            await callback.answer()
         return
     teams = await db.get_teams_by_division(conn, division["id"])
     subs = {s["chlhl_id"] for s in
@@ -535,18 +658,46 @@ async def show_subs_teams(callback: CallbackQuery, division_chlhl_id: int) -> No
     if not teams:
         await safe_edit(callback.message, "В этом дивизионе пока нет команд.",
                         match_list_kb(back_to="subs_team"))
-        await callback.answer()
+        if answer:
+            await callback.answer()
         return
     builder = InlineKeyboardBuilder()
-    for t in teams:
+    page = max(0, min(page, (len(teams) - 1) // 10))
+    for t in teams[page * 10:(page + 1) * 10]:
         mark = "✅ " if t["chlhl_id"] in subs else ""
         builder.row(InlineKeyboardButton(
-            text=f"{mark}{t['name']}", callback_data=f"toggle_team_{t['chlhl_id']}"))
+            text=f"{mark}{t['name']}",
+            callback_data=f"set_team_{t['chlhl_id']}_{0 if t['chlhl_id'] in subs else 1}:d{division_chlhl_id}"))
+    add_page_buttons(builder, page, len(teams), f"subpage:t:{division_chlhl_id}")
     builder.row(*_back_row("subs_team"), *_main_menu_row())
     await safe_edit(callback.message,
                     f"Дивизион «{esc(division['name'])}» (✅ — подписка активна):",
                     builder.as_markup())
-    await callback.answer()
+    if answer:
+        await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^set_(div|team)_\d+_[01](?::d\d+)?$"))
+async def cb_set_subscription(callback: CallbackQuery) -> None:
+    match = re.fullmatch(r"set_(div|team)_(\d+)_([01])(?::d(\d+))?", callback.data)
+    kind_code, id_text, state, context = match.groups()
+    kind = "division" if kind_code == "div" else "team"
+    target_id = int(id_text)
+    conn = db_conn()
+    try:
+        target = await (db.get_division_by_chlhl_id(conn, target_id) if kind == "division"
+                        else db.get_team_by_chlhl_id(conn, target_id))
+        if target is None:
+            raise LookupError
+        await db.set_subscription(conn, callback.from_user.id, kind, target_id, state == "1")
+        await callback.answer("Подписка оформлена ✅" if state == "1" else "Подписка отменена")
+        if kind == "division":
+            await show_subs_divisions(callback, answer=False)
+        else:
+            division_id = int(context) if context else target['division_chlhl_id']
+            await show_subs_teams(callback, division_id, answer=False)
+    except LookupError:
+        await callback.answer("Цель подписки не найдена", show_alert=True)
 
 
 async def handle_toggle(callback: CallbackQuery, kind: str,
@@ -589,7 +740,7 @@ async def cb_toggle_team(callback: CallbackQuery) -> None:
         await callback.answer()
 
 
-async def render_subs_list(callback: CallbackQuery) -> None:
+async def render_subs_list(callback: CallbackQuery, page: int = 0) -> None:
     """Список подписок с кнопками отписки (без ответа на callback)."""
     conn = db_conn()
     subs = await db.get_user_subscriptions(conn, callback.from_user.id)
@@ -601,11 +752,13 @@ async def render_subs_list(callback: CallbackQuery) -> None:
             section_menu_kb("subs"))
         return
     builder = InlineKeyboardBuilder()
-    for s in subs:
+    page = max(0, min(page, (len(subs) - 1) // 10))
+    for s in subs[page * 10:(page + 1) * 10]:
         icon = "🏆" if s["kind"] == "division" else "🏒"
         builder.row(InlineKeyboardButton(
-            text=f"{icon} {s['name']} — ❌ отписаться",
-            callback_data=f"unsub_{'div' if s['kind'] == 'division' else 'team'}_{s['chlhl_id']}"))
+            text=f"{icon} {s['name'][:55]} — ❌ отписаться",
+            callback_data=f"uns:{'d' if s['kind'] == 'division' else 't'}:{s['chlhl_id']}:{page}"))
+    add_page_buttons(builder, page, len(subs), "mysubs")
     builder.row(*_back_row("menu_subs"), *_main_menu_row())
     await safe_edit(callback.message, "🔔 Твои подписки:", builder.as_markup())
 
@@ -616,18 +769,34 @@ async def cb_subs_list(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-async def handle_unsub(callback: CallbackQuery, kind: str, chlhl_id: int) -> None:
+@router.callback_query(F.data.regexp(r"^mysubs:\d+$"))
+async def cb_mysubs_page(callback: CallbackQuery) -> None:
+    await render_subs_list(callback, int(callback.data.split(":")[1]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^uns:[dt]:\d+:\d+$"))
+async def cb_mysubs_unsubscribe(callback: CallbackQuery) -> None:
+    _, kind, target_id, page = callback.data.split(":")
+    await handle_unsub(callback, "division" if kind == "d" else "team",
+                       int(target_id), int(page))
+
+
+async def handle_unsub(callback: CallbackQuery, kind: str, chlhl_id: int,
+                       page: int = 0) -> None:
     conn = db_conn()
     subs = {s["chlhl_id"]: s for s in
             await db.get_user_subscriptions(conn, callback.from_user.id)
             if s["kind"] == kind}
     if chlhl_id in subs:
-        await db.toggle_subscription(conn, callback.from_user.id, kind,
-                                     chlhl_id, subs[chlhl_id]["name"])
-        await callback.answer("Подписка отменена")
+        try:
+            changed = await db.set_subscription(conn, callback.from_user.id, kind, chlhl_id, False)
+        except LookupError:
+            changed = False
+        await callback.answer("Подписка отменена" if changed else "Подписка уже отменена")
     else:
         await callback.answer("Подписка уже отменена")
-    await render_subs_list(callback)
+    await render_subs_list(callback, page)
 
 
 @router.callback_query(F.data.regexp(r"^unsub_div_(\d+)$"))
@@ -642,6 +811,13 @@ async def cb_unsub_team(callback: CallbackQuery) -> None:
     await handle_unsub(callback, "team", team_chlhl_id)
 
 
+@router.callback_query()
+async def cb_unknown(callback: CallbackQuery) -> None:
+    await callback.answer("Эта кнопка устарела. Откройте главное меню.")
+    if isinstance(callback.message, Message):
+        await safe_edit(callback.message, "Главное меню — выбери раздел:", main_menu_kb())
+
+
 # ================================================== middleware аккаунтов
 
 class AccountLoggingMiddleware(BaseMiddleware):
@@ -652,8 +828,13 @@ class AccountLoggingMiddleware(BaseMiddleware):
 
     def __init__(self, conn) -> None:
         self.conn = conn
+        self._lock = asyncio.Lock()
 
     async def __call__(self, handler, event: Update, data: dict):
+        async with self._lock:
+            return await self._process(handler, event, data)
+
+    async def _process(self, handler, event: Update, data: dict):
         user: User | None = data.get("event_from_user")
         if user is not None and not user.is_bot:
             try:
@@ -666,7 +847,7 @@ class AccountLoggingMiddleware(BaseMiddleware):
                     language_code=user.language_code,
                     is_bot=user.is_bot,
                     is_premium=bool(getattr(user, "is_premium", False)),
-                    raw=user.model_dump(exclude_none=True, exclude={"id"}),
+                    raw=user.model_dump(exclude_none=True),
                 )
                 await db.record_first_connect(self.conn, user.id)
             except Exception:
@@ -686,6 +867,7 @@ async def update_data(bot: Bot | None = None) -> None:
     Защита от наложения обновлений — ``asyncio.Lock``. Ошибка обновления
     логируется и не роняет бота; при недоступности сайта бот отвечает из БД.
     """
+    global _refresh_state, _last_success
     if _update_lock.locked():
         return
     async with _update_lock:
@@ -694,15 +876,28 @@ async def update_data(bot: Bot | None = None) -> None:
             divisions, teams, matches, successful = await scraper.run_scraper(with_status=True)
             if not divisions:
                 log.warning("Обновление пропущено: сайт недоступен или пуст")
+                _refresh_state = "failed"
                 return
             conn = await db.connect()
             await db.save_divisions(conn, [d.__dict__ for d in divisions])
             await db.save_teams(conn, [t.__dict__ for t in teams])
+            for division_id in tuple(successful):
+                old_count = await db.count_matches_in_division(conn, division_id)
+                new_count = sum(m.division_chlhl_id == division_id for m in matches)
+                if old_count >= 10 and new_count * 2 < old_count:
+                    log.warning("Подозрительно неполный сбор дивизиона %s: %s из %s; пропущен",
+                                division_id, new_count, old_count)
+                    successful.discard(division_id)
+                    matches = [m for m in matches if m.division_chlhl_id != division_id]
             new_matches = await db.save_matches(conn, [m.__dict__ for m in matches],
                                                 successful_divisions=successful, notify=bot is not None)
+            _last_success = await db.last_successful_sync(conn)
+            _refresh_state = ("ok" if len(successful) == len(divisions) else
+                              "partial" if successful else "failed")
             log.info("Обновление завершено: матчей %s, новых %s",
                      len(matches), len(new_matches))
         except Exception:
+            _refresh_state = "failed"
             log.exception("Ошибка обновления данных")
         finally:
             if conn is not None:
@@ -748,40 +943,35 @@ async def deliver_pending(bot: Bot) -> None:
     async with _delivery_lock:
         conn = await db.connect()
         try:
-            rows = await (await conn.execute("""
-                SELECT n.id AS delivery_id, n.user_id, m.*, d.name AS division_name
-                FROM notification_deliveries n
-                JOIN upcoming_matches m ON m.chlhl_id=n.match_source_id
-                JOIN divisions d ON d.id=m.division_id
-                WHERE n.status='pending' AND (n.next_attempt_at IS NULL OR n.next_attempt_at<=?)
-                ORDER BY n.id LIMIT 100
-            """, (db.utc_now(),))).fetchall()
+            rows = await db.pending_deliveries(conn)
             for m in rows:
-                users = await db.get_subscribers_for_match(conn, (await (await conn.execute(
-                    "SELECT chlhl_id FROM divisions WHERE id=?", (m['division_id'],))).fetchone())[0],
-                    m['team1_id'], m['team2_id'])
+                users = await db.get_subscribers_for_match(conn, m['division_chlhl_id'],
+                                                            m['team1_id'], m['team2_id'])
                 if m['user_id'] not in users:
-                    await conn.execute("UPDATE notification_deliveries SET status='cancelled' WHERE id=?", (m['delivery_id'],))
-                    await conn.commit()
+                    await db.finish_delivery(conn, m['delivery_id'], 'cancelled')
                     continue
                 text = (f"🆕 Новая игра: <b>{esc(m['team1_name'])} – {esc(m['team2_name'])}</b>\n"
                         f"🏆 {esc(m['division_name'])}\n"
                         f"📅 {esc(m['date'] or 'Уточняется')} {esc(m['time'] or 'Уточняется')}\n"
                         f"🏟 {esc(m['stadium'] or 'Уточняется')}\n📍 {esc(m['address'] or 'Уточняется')}")
+                rate_limited = False
                 try:
-                    await bot.send_message(m['user_id'], text, parse_mode='HTML')
-                except TelegramForbiddenError:
-                    await conn.execute("UPDATE notification_deliveries SET status='failed', attempts=attempts+1 WHERE id=?", (m['delivery_id'],))
+                    for part in match_pages([text]):
+                        await bot.send_message(m['user_id'], part, parse_mode='HTML')
+                        await asyncio.sleep(NOTIFY_THROTTLE)
+                except (TelegramForbiddenError, TelegramBadRequest):
+                    await db.finish_delivery(conn, m['delivery_id'], 'failed')
                 except Exception as exc:
                     from datetime import datetime, timedelta, timezone
+                    rate_limited = isinstance(exc, TelegramRetryAfter)
                     delay = max(60, getattr(exc, 'retry_after', 60))
                     next_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec='seconds')
-                    await conn.execute("UPDATE notification_deliveries SET attempts=attempts+1, next_attempt_at=? WHERE id=?", (next_at, m['delivery_id']))
+                    await db.postpone_delivery(conn, m['delivery_id'], next_at, all_pending=rate_limited)
                     log.warning("Не удалось доставить уведомление пользователю %s: %s", m['user_id'], exc)
                 else:
-                    await conn.execute("UPDATE notification_deliveries SET status='sent', sent_at=?, attempts=attempts+1 WHERE id=?", (db.utc_now(), m['delivery_id']))
-                await conn.commit()
-                await asyncio.sleep(NOTIFY_THROTTLE)
+                    await db.finish_delivery(conn, m['delivery_id'], 'sent')
+                if rate_limited:
+                    break
         finally:
             await conn.close()
 
@@ -832,7 +1022,10 @@ def setup_logging() -> None:
 # =================================================================== запуск
 
 async def main(token: str) -> None:
+    global _last_success, _refresh_state
     set_conn(await db.connect())
+    _last_success = await db.last_successful_sync(_conn)
+    _refresh_state = "loading"
     initial_update = asyncio.create_task(update_data())
 
     bot = Bot(token=token)
@@ -854,6 +1047,8 @@ async def main(token: str) -> None:
         initial_update.cancel()
         delivery_task.cancel()
         await asyncio.gather(initial_update, delivery_task, return_exceptions=True)
+        async with _update_lock, _delivery_lock:
+            pass
         await _conn.close()
 
 

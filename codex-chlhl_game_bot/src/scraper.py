@@ -19,7 +19,8 @@ import html as html_module
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Iterable, Optional
 
 import aiohttp
@@ -64,8 +65,8 @@ class Team:
 class Match:
     chlhl_id: int
     division_chlhl_id: int
-    date: str                       # ISO YYYY-MM-DD (или пусто, если не разобралось)
-    time: str
+    date: Optional[str]             # ISO YYYY-MM-DD, либо None
+    time: Optional[str]
     team1_name: str
     team2_name: str
     score1: Optional[int] = None
@@ -75,6 +76,7 @@ class Match:
     team2_id: Optional[int] = None
     stadium: Optional[str] = None
     address: Optional[str] = None
+    status: str = "unknown"
 
 
 MONTHS = {
@@ -102,8 +104,7 @@ def normalize_date(date_text: str, weekday_text: str = "",
     Сайт отдаёт даты без года (например ``"22 ОКТ."`` вместе с днём недели
     ``"ЧТ"``), поэтому год восстанавливается: берётся ближайший к ``today``
     год, для которого дата существует и день недели совпадает (в пределах
-    ±200 дней). Если совпадений по дню недели нет — берётся ближайшая дата
-    без учёта дня недели. Неразбираемый ввод даёт ``None``.
+    ±200 дней). Если совпадения нет, год не угадывается.
     """
     today = today or date.today()
     match = DATE_RE.search(date_text or "")
@@ -113,6 +114,13 @@ def normalize_date(date_text: str, weekday_text: str = "",
     month = MONTHS.get(match.group(2).lower()[:3])
     if month is None:
         return None
+
+    year_match = re.search(r"\b(?:19|20)\d{2}\b", date_text)
+    if year_match:
+        try:
+            return date(int(year_match.group()), month, day).isoformat()
+        except ValueError:
+            return None
 
     weekday = WEEKDAYS.get((weekday_text or "").strip().upper()[:2])
 
@@ -207,6 +215,9 @@ def parse_matches_list_html(page_html: str, division_chlhl_id: int,
         date_part = parts[0] if parts else ""
         weekday_part = parts[1] if len(parts) > 1 else ""
         time_part = parts[2] if len(parts) > 2 else ""
+        time_match = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", time_part)
+        normalized_time = (f"{int(time_match.group(1)):02d}:{time_match.group(2)}"
+                           if time_match else None)
 
         teams = [clean_text(el.get_text()) or ""
                  for el in item.select("div.blk-tprofile__mo-team")]
@@ -224,17 +235,25 @@ def parse_matches_list_html(page_html: str, division_chlhl_id: int,
                     scores[i] = None
 
         is_played = all(score is not None and score >= 0 for score in scores)
+        raw_scores = [clean_text(cell.get_text()) for cell in score_cells[:2]]
+        status = ("finished" if is_played else
+                  "scheduled" if len(raw_scores) == 2 and all(value == "-" for value in raw_scores)
+                  else "unknown")
+        if status == "unknown":
+            scores = [None, None]
+            log.warning("Не удалось определить статус матча %s", chlhl_id)
 
         out.append(Match(
             chlhl_id=chlhl_id,
             division_chlhl_id=division_chlhl_id,
-            date=normalize_date(date_part, weekday_part, today=today) or "",
-            time=time_part or "",
+            date=normalize_date(date_part, weekday_part, today=today),
+            time=normalized_time,
             team1_name=teams[0],
             team2_name=teams[1],
             score1=scores[0],
             score2=scores[1],
             is_played=is_played,
+            status=status,
         ))
     return out
 
@@ -275,6 +294,22 @@ def parse_match_details_html(page_html: str) -> dict:
     return result
 
 
+def retry_after_seconds(value: str | None) -> float | None:
+    """Задержка из Retry-After: число секунд или HTTP-дата."""
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            parsed = parsedate_to_datetime(value)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
 async def fetch(url: str) -> Optional[str]:
     """Вежливо скачивает страницу: таймаут, ретраи с паузой, общий семафор.
 
@@ -285,6 +320,7 @@ async def fetch(url: str) -> Optional[str]:
     async with _fetch_semaphore:
         await asyncio.sleep(REQUEST_PAUSE)
         for attempt in range(1, RETRIES + 1):
+            retry_delay = RETRY_PAUSE * attempt
             try:
                 async with aiohttp.ClientSession(
                         timeout=REQUEST_TIMEOUT, headers=HEADERS) as session:
@@ -294,11 +330,22 @@ async def fetch(url: str) -> Optional[str]:
                         body = (await response.text())[:200]
                         log.warning("HTTP %s при запросе %s (попытка %s/%s): %s",
                                     response.status, url, attempt, RETRIES, body)
+                        if response.status == 468:
+                            return None
+                        if response.status == 429:
+                            advised = retry_after_seconds(response.headers.get("Retry-After"))
+                            if advised is not None:
+                                retry_delay = max(retry_delay, advised)
+                            if retry_delay > 60:
+                                log.warning("Повтор запроса отложен до следующего обновления: %s", url)
+                                return None
+                        elif 400 <= response.status < 500:
+                            return None
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 log.warning("Ошибка запроса %s (попытка %s/%s): %s",
                             url, attempt, RETRIES, exc)
             if attempt < RETRIES:
-                await asyncio.sleep(RETRY_PAUSE * attempt)
+                await asyncio.sleep(retry_delay)
         log.error("Не удалось получить страницу %s после %s попыток", url, RETRIES)
         return None
 
@@ -329,12 +376,20 @@ async def _gather_with_details(divisions: list[Division]) -> tuple[list[Team], l
             return
         successful.add(division.chlhl_id)
 
-        await asyncio.gather(*[
+        detail_results = await asyncio.gather(*[
             _enrich_match_details(m) for m in division_matches
-        ])
+        ], return_exceptions=True)
+        for match, result in zip(division_matches, detail_results):
+            if isinstance(result, BaseException):
+                log.warning("Ошибка деталей матча %s: %s", match.chlhl_id, result)
         matches.extend(division_matches)
 
-    await asyncio.gather(*[process_division(d) for d in divisions])
+    results = await asyncio.gather(*[process_division(d) for d in divisions],
+                                   return_exceptions=True)
+    for division, result in zip(divisions, results):
+        if isinstance(result, BaseException):
+            successful.discard(division.chlhl_id)
+            log.warning("Ошибка обработки дивизиона %s: %s", division.name, result)
     return teams, matches, successful
 
 

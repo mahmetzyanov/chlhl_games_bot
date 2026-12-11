@@ -266,3 +266,183 @@ async def test_initial_sync_and_queue_are_per_division(tmp_path):
     conn = await db.connect(path)
     assert (await (await conn.execute('SELECT COUNT(*) FROM notification_deliveries WHERE status="pending"')).fetchone())[0] == 1
     await conn.close()
+
+
+async def test_set_subscription_is_idempotent(tmp_path):
+    conn = await init(tmp_path / 'set.db')
+    assert await db.set_subscription(conn, 42, 'division', DIV['chlhl_id'], True)
+    assert not await db.set_subscription(conn, 42, 'division', DIV['chlhl_id'], True)
+    assert await db.set_subscription(conn, 42, 'division', DIV['chlhl_id'], False)
+    assert not await db.set_subscription(conn, 42, 'division', DIV['chlhl_id'], False)
+    events = await db.get_account_events(conn, 42)
+    assert [event['event_type'] for event in events] == ['subscribe', 'unsubscribe']
+    await conn.close()
+
+
+async def test_db_enforces_subscription_target_and_cross_table_identity(tmp_path):
+    conn = await init(tmp_path / 'constraints.db')
+    assert (await (await conn.execute('PRAGMA foreign_keys')).fetchone())[0] == 1
+    with pytest.raises(sqlite3.IntegrityError):
+        await conn.execute('INSERT INTO subscriptions(user_id) VALUES (42)')
+    await conn.rollback()
+    await db.save_matches(conn, [make_match()])
+    with pytest.raises(sqlite3.IntegrityError):
+        await conn.execute('''INSERT INTO finished_matches
+            (chlhl_id,division_id,team1_name,team2_name,is_played,first_seen_at,updated_at)
+            VALUES (5923752,1,'A','B',1,'now','now')''')
+    await conn.rollback()
+    await conn.close()
+
+
+async def test_concurrent_database_initialization_and_match_saves(tmp_path):
+    path = tmp_path / 'parallel.db'
+    connections = await asyncio.gather(*(db.connect(path) for _ in range(5)))
+    try:
+        await db.save_divisions(connections[0], [DIV])
+        results = await asyncio.gather(*(db.save_matches(conn, [make_match()]) for conn in connections))
+        assert sum(len(result) for result in results) == 1
+        count = (await (await connections[0].execute('SELECT COUNT(*) FROM matches')).fetchone())[0]
+        assert count == 1
+    finally:
+        await asyncio.gather(*(conn.close() for conn in connections))
+
+
+async def test_concurrent_idempotent_subscriptions_and_foreign_key(tmp_path):
+    path = tmp_path / 'concurrent-subs.db'
+    connections = await asyncio.gather(*(db.connect(path) for _ in range(4)))
+    try:
+        await db.save_divisions(connections[0], [DIV])
+        results = await asyncio.gather(*(db.set_subscription(c, 9876543210, 'division', DIV['chlhl_id'], True) for c in connections))
+        assert sum(results) == 1
+        events = await db.get_account_events(connections[0], 9876543210)
+        assert [e['event_type'] for e in events] == ['subscribe']
+        fks = await (await connections[0].execute('PRAGMA foreign_key_list(subscriptions)')).fetchall()
+        assert any(row['table'] == 'users' for row in fks)
+        assert not await (await connections[0].execute('PRAGMA foreign_key_check')).fetchall()
+    finally:
+        await asyncio.gather(*(c.close() for c in connections))
+
+
+async def test_unknown_team_is_preserved_and_linked_later(tmp_path):
+    conn = await init(tmp_path / 'late-team.db')
+    try:
+        await db.save_matches(conn, [make_match(team1_id=999999, team1_name='Новая команда')])
+        match = (await db.get_upcoming_by_division(conn, 1))[0]
+        assert match['team1_id'] is None and match['team1_source_id'] == 999999
+        await db.save_teams(conn, [{'chlhl_id': 999999, 'name': 'Новая команда', 'division_chlhl_id': DIV['chlhl_id']}])
+        match = (await db.get_upcoming_by_division(conn, 1))[0]
+        assert match['team1_id'] == 999999
+        assert (await db.get_upcoming_by_team(conn, 999999))[0]['chlhl_id'] == match['chlhl_id']
+        with pytest.raises(sqlite3.IntegrityError):
+            await conn.execute('UPDATE upcoming_matches SET team1_id=777777 WHERE chlhl_id=?', (match['chlhl_id'],))
+        await conn.rollback()
+        assert not await (await conn.execute('PRAGMA foreign_key_check')).fetchall()
+    finally:
+        await conn.close()
+
+
+async def test_migration_from_v3_preserves_known_and_unknown_team_ids(tmp_path):
+    path = tmp_path / 'old-v3.db'
+    raw = sqlite3.connect(path)
+    raw.executescript(db.SCHEMA)
+    raw.executescript('''
+        INSERT INTO divisions(id,chlhl_id,name) VALUES(1,100,'Лига');
+        INSERT INTO teams(id,chlhl_id,division_id,name) VALUES(1,200,1,'Команда');
+        DROP TABLE matches;
+        CREATE TABLE upcoming_matches (
+            id INTEGER PRIMARY KEY, chlhl_id INTEGER UNIQUE NOT NULL, division_id INTEGER NOT NULL,
+            team1_id INTEGER, team2_id INTEGER, team1_name TEXT NOT NULL, team2_name TEXT NOT NULL,
+            date TEXT, time TEXT, stadium TEXT, address TEXT, score1 INTEGER, score2 INTEGER,
+            is_played INTEGER NOT NULL, first_seen_at TEXT NOT NULL, updated_at TEXT NOT NULL, source_url TEXT
+        );
+        CREATE TABLE finished_matches AS SELECT * FROM upcoming_matches WHERE 0;
+        INSERT INTO upcoming_matches VALUES(1,10,1,200,999,'Известная','Неизвестная',NULL,NULL,NULL,NULL,NULL,NULL,0,'first','last','url');
+        CREATE VIEW matches AS SELECT * FROM upcoming_matches UNION ALL SELECT * FROM finished_matches;
+        PRAGMA user_version=3;
+    ''')
+    raw.close()
+    conn = await db.connect(path)
+    try:
+        row = (await (await conn.execute('SELECT * FROM upcoming_matches')).fetchone())
+        assert (row['team1_id'], row['team2_id'], row['team1_source_id'], row['team2_source_id']) == (200, None, 200, 999)
+        assert (row['first_seen_at'], row['updated_at'], row['source_url']) == ('first', 'last', 'url')
+        fk = await (await conn.execute('PRAGMA foreign_key_list(upcoming_matches)')).fetchall()
+        assert {r['from'] for r in fk if r['table'] == 'teams'} == {'team1_id', 'team2_id'}
+        assert not await (await conn.execute('PRAGMA foreign_key_check')).fetchall()
+    finally:
+        await conn.close()
+
+
+async def test_migrations_are_serialized_across_processes(tmp_path):
+    import sys
+    path = tmp_path / 'processes.db'
+    source = "import asyncio,sys; sys.path.insert(0,'src'); import database as db; exec('async def run():\\n c=await db.connect(sys.argv[1])\\n await c.close()'); asyncio.run(run())"
+    processes = await asyncio.gather(*(asyncio.create_subprocess_exec(
+        sys.executable, '-c', source, str(path), stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE) for _ in range(6)))
+    results = await asyncio.gather(*(process.communicate() for process in processes))
+    assert all(process.returncode == 0 for process in processes), [err.decode() for _, err in results]
+    conn = await db.connect(path)
+    try:
+        assert (await (await conn.execute('PRAGMA user_version')).fetchone())[0] == 5
+        assert not await (await conn.execute('PRAGMA foreign_key_check')).fetchall()
+    finally:
+        await conn.close()
+
+
+async def test_match_queries_include_each_match_division(tmp_path):
+    conn = await init(tmp_path / 'divisions-in-cards.db')
+    try:
+        await db.save_teams(conn, [{**TEAM, 'division_chlhl_id': DIV2['chlhl_id']}])
+        await db.save_matches(conn, [
+            make_match(1),
+            make_match(2, division_chlhl_id=DIV2['chlhl_id']),
+            make_match(3, is_played=True, score1=0, score2=0),
+            make_match(4, division_chlhl_id=DIV2['chlhl_id'], is_played=True, score1=1, score2=2),
+        ])
+        second = await db.get_division_by_chlhl_id(conn, DIV2['chlhl_id'])
+        future = await db.get_upcoming_by_team(conn, TEAM['chlhl_id'])
+        past = await db.get_past_by_team(conn, TEAM['chlhl_id'])
+        assert {r['division_name'] for r in future} == {DIV['name'], DIV2['name']}
+        assert {r['division_name'] for r in past} == {DIV['name'], DIV2['name']}
+        assert (await db.get_upcoming_by_division(conn, second['id']))[0]['division_name'] == DIV2['name']
+        assert (await db.get_past_by_division(conn, second['id']))[0]['division_name'] == DIV2['name']
+    finally:
+        await conn.close()
+
+
+async def test_unknown_status_does_not_notify_and_explicit_reversal_preserves_identity(tmp_path):
+    conn = await init(tmp_path / 'statuses.db')
+    try:
+        await db.set_subscription(conn, 42, 'division', DIV['chlhl_id'], True)
+        await db.save_matches(conn, [], successful_divisions={DIV['chlhl_id']})
+        unknown = make_match(123, status='unknown', score1=None, score2=None)
+        assert await db.save_matches(conn, [unknown], successful_divisions={DIV['chlhl_id']}, notify=True) == []
+        assert (await (await conn.execute('SELECT status FROM upcoming_matches WHERE chlhl_id=123')).fetchone())[0] == 'unknown'
+        assert not await db.get_upcoming_by_division(conn, 1)
+        assert not await (await conn.execute('SELECT * FROM notification_deliveries')).fetchall()
+        await db.save_matches(conn, [make_match(123, status='finished', is_played=True, score1=1, score2=0)])
+        first = (await (await conn.execute('SELECT first_seen_at FROM finished_matches WHERE chlhl_id=123')).fetchone())[0]
+        await db.save_matches(conn, [unknown])
+        assert len(await db.get_past_by_division(conn, 1)) == 1
+        await db.save_matches(conn, [make_match(123, status='scheduled', is_played=False)])
+        row = (await db.get_upcoming_by_division(conn, 1))[0]
+        assert row['first_seen_at'] == first and row['score1'] is None and row['score2'] is None
+        assert not await (await conn.execute('SELECT * FROM notification_deliveries')).fetchall()
+    finally:
+        await conn.close()
+
+
+async def test_failed_match_transition_rolls_back_original(tmp_path):
+    conn = await init(tmp_path / 'failed-transition.db')
+    try:
+        await db.save_matches(conn, [make_match()])
+        await conn.execute('''CREATE TRIGGER reject_result BEFORE INSERT ON finished_matches
+            BEGIN SELECT RAISE(ABORT, 'simulated failure'); END''')
+        await conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            await db.save_matches(conn, [make_match(is_played=True, score1=1, score2=0)])
+        assert len(await db.get_upcoming_by_division(conn, 1)) == 1
+        assert not await db.get_past_by_division(conn, 1)
+    finally:
+        await conn.close()

@@ -8,8 +8,11 @@
 """
 from __future__ import annotations
 
+import asyncio
+import weakref
 import json
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any, Optional
 
@@ -123,47 +126,179 @@ _USERS_COLUMNS = {
 }
 
 
+_initialization_locks = weakref.WeakKeyDictionary()
+
+
 async def connect(db_path: Path | str = DB_PATH) -> aiosqlite.Connection:
+    """Сериализует инициализацию и миграции в рамках цикла событий."""
+    loop = asyncio.get_running_loop()
+    locks = _initialization_locks.setdefault(loop, {})
+    lock = locks.setdefault(str(Path(db_path).resolve()), asyncio.Lock())
+    async with lock:
+        return await _connect_initialized(db_path)
+
+
+async def _execute_script(conn: aiosqlite.Connection, script: str) -> None:
+    """Выполняет DDL внутри уже открытой транзакции без неявного COMMIT."""
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            await conn.execute(statement)
+            statement = ""
+    if statement.strip() and not all(line.strip().startswith("--") or not line.strip() for line in statement.splitlines()):
+        raise ValueError("Незавершённый SQL в миграции")
+
+
+async def _connect_initialized(db_path: Path | str) -> aiosqlite.Connection:
     """Открывает соединение, создаёт схему и мигрирует старые базы."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = await aiosqlite.connect(path)
     conn.row_factory = aiosqlite.Row
-    await conn.executescript(SCHEMA)
-    columns_cursor = await conn.execute("PRAGMA table_info(users)")
-    columns = {row[1] for row in await columns_cursor.fetchall()}
-    for column, col_type in _USERS_COLUMNS.items():
-        if column not in columns:
-            await conn.execute(f"ALTER TABLE users ADD COLUMN {column} {col_type}")
-    # Версия 1: перенос единой таблицы в физические таблицы состояний.
-    version = (await (await conn.execute("PRAGMA user_version")).fetchone())[0]
-    if version < 1:
-        await conn.executescript("""
-            BEGIN IMMEDIATE;
-            CREATE TABLE upcoming_matches (
-                id INTEGER PRIMARY KEY, chlhl_id INTEGER UNIQUE NOT NULL,
-                division_id INTEGER NOT NULL REFERENCES divisions(id), team1_id INTEGER, team2_id INTEGER,
-                team1_name TEXT NOT NULL, team2_name TEXT NOT NULL, date TEXT, time TEXT,
-                stadium TEXT, address TEXT, score1 INTEGER, score2 INTEGER,
-                is_played INTEGER NOT NULL DEFAULT 0 CHECK(is_played = 0),
-                first_seen_at TEXT NOT NULL, updated_at TEXT NOT NULL
-            );
-            CREATE TABLE finished_matches (
-                id INTEGER PRIMARY KEY, chlhl_id INTEGER UNIQUE NOT NULL,
-                division_id INTEGER NOT NULL REFERENCES divisions(id), team1_id INTEGER, team2_id INTEGER,
-                team1_name TEXT NOT NULL, team2_name TEXT NOT NULL, date TEXT, time TEXT,
-                stadium TEXT, address TEXT, score1 INTEGER, score2 INTEGER,
-                is_played INTEGER NOT NULL DEFAULT 1 CHECK(is_played = 1),
-                first_seen_at TEXT NOT NULL, updated_at TEXT NOT NULL
-            );
-            INSERT INTO upcoming_matches SELECT *, datetime('now'), datetime('now') FROM matches WHERE is_played = 0;
-            INSERT INTO finished_matches SELECT *, datetime('now'), datetime('now') FROM matches WHERE is_played = 1;
-            DROP TABLE matches;
-            CREATE VIEW matches AS SELECT * FROM upcoming_matches UNION ALL SELECT * FROM finished_matches;
-            PRAGMA user_version = 1;
-            COMMIT;
-        """)
-    await conn.commit()
+    await conn.execute("PRAGMA foreign_keys=ON")
+    await conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+        await _execute_script(conn, SCHEMA)
+        columns_cursor = await conn.execute("PRAGMA table_info(users)")
+        columns = {row[1] for row in await columns_cursor.fetchall()}
+        for column, col_type in _USERS_COLUMNS.items():
+            if column not in columns:
+                await conn.execute(f"ALTER TABLE users ADD COLUMN {column} {col_type}")
+        # Версия 1: перенос единой таблицы в физические таблицы состояний.
+        version = (await (await conn.execute("PRAGMA user_version")).fetchone())[0]
+        if version < 1:
+            await _execute_script(conn, """
+                CREATE TABLE upcoming_matches (
+                    id INTEGER PRIMARY KEY, chlhl_id INTEGER UNIQUE NOT NULL,
+                    division_id INTEGER NOT NULL REFERENCES divisions(id), team1_id INTEGER, team2_id INTEGER,
+                    team1_name TEXT NOT NULL, team2_name TEXT NOT NULL, date TEXT, time TEXT,
+                    stadium TEXT, address TEXT, score1 INTEGER, score2 INTEGER,
+                    is_played INTEGER NOT NULL DEFAULT 0 CHECK(is_played = 0),
+                    first_seen_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE finished_matches (
+                    id INTEGER PRIMARY KEY, chlhl_id INTEGER UNIQUE NOT NULL,
+                    division_id INTEGER NOT NULL REFERENCES divisions(id), team1_id INTEGER, team2_id INTEGER,
+                    team1_name TEXT NOT NULL, team2_name TEXT NOT NULL, date TEXT, time TEXT,
+                    stadium TEXT, address TEXT, score1 INTEGER, score2 INTEGER,
+                    is_played INTEGER NOT NULL DEFAULT 1 CHECK(is_played = 1),
+                    first_seen_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                INSERT INTO upcoming_matches SELECT *, datetime('now'), datetime('now') FROM matches WHERE is_played = 0;
+                INSERT INTO finished_matches SELECT *, datetime('now'), datetime('now') FROM matches WHERE is_played = 1;
+                DROP TABLE matches;
+                CREATE VIEW matches AS SELECT * FROM upcoming_matches UNION ALL SELECT * FROM finished_matches;
+                PRAGMA user_version = 1;
+            """)
+        if version < 2:
+            await _execute_script(conn, """
+                ALTER TABLE upcoming_matches ADD COLUMN source_url TEXT;
+                ALTER TABLE finished_matches ADD COLUMN source_url TEXT;
+                UPDATE upcoming_matches SET source_url='https://chlhl.ru/match/' || chlhl_id;
+                UPDATE finished_matches SET source_url='https://chlhl.ru/match/' || chlhl_id;
+                CREATE TRIGGER IF NOT EXISTS subscriptions_one_target_insert
+                BEFORE INSERT ON subscriptions WHEN (NEW.division_id IS NULL) = (NEW.team_id IS NULL)
+                BEGIN SELECT RAISE(ABORT, 'exactly one subscription target is required'); END;
+                CREATE TRIGGER IF NOT EXISTS subscriptions_one_target_update
+                BEFORE UPDATE ON subscriptions WHEN (NEW.division_id IS NULL) = (NEW.team_id IS NULL)
+                BEGIN SELECT RAISE(ABORT, 'exactly one subscription target is required'); END;
+                CREATE TRIGGER IF NOT EXISTS upcoming_unique_across_tables
+                BEFORE INSERT ON upcoming_matches WHEN EXISTS(SELECT 1 FROM finished_matches WHERE chlhl_id=NEW.chlhl_id)
+                BEGIN SELECT RAISE(ABORT, 'match already finished'); END;
+                CREATE TRIGGER IF NOT EXISTS finished_unique_across_tables
+                BEFORE INSERT ON finished_matches WHEN EXISTS(SELECT 1 FROM upcoming_matches WHERE chlhl_id=NEW.chlhl_id)
+                BEGIN SELECT RAISE(ABORT, 'match already upcoming'); END;
+                PRAGMA user_version=2;
+            """)
+        if version < 3:
+            await _execute_script(conn, """
+                INSERT OR IGNORE INTO users(user_id)
+                    SELECT user_id FROM subscriptions UNION SELECT user_id FROM account_events
+                    UNION SELECT user_id FROM notification_deliveries;
+                CREATE TABLE subscriptions_v3 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL REFERENCES users(user_id),
+                    division_id INTEGER REFERENCES divisions(id),
+                    team_id INTEGER REFERENCES teams(id),
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+                    CHECK ((division_id IS NULL) != (team_id IS NULL))
+                );
+                INSERT INTO subscriptions_v3(id,user_id,division_id,team_id)
+                    SELECT id,user_id,division_id,team_id FROM subscriptions;
+                DROP TABLE subscriptions;
+                ALTER TABLE subscriptions_v3 RENAME TO subscriptions;
+                CREATE UNIQUE INDEX idx_subscriptions_user_division
+                    ON subscriptions(user_id, division_id) WHERE division_id IS NOT NULL;
+                CREATE UNIQUE INDEX idx_subscriptions_user_team
+                    ON subscriptions(user_id, team_id) WHERE team_id IS NOT NULL;
+                CREATE TABLE account_events_v3 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL REFERENCES users(user_id),
+                    event_type TEXT NOT NULL, target_type TEXT, target_id INTEGER,
+                    target_name TEXT, created_at TEXT NOT NULL
+                );
+                INSERT INTO account_events_v3 SELECT * FROM account_events;
+                DROP TABLE account_events;
+                ALTER TABLE account_events_v3 RENAME TO account_events;
+                CREATE UNIQUE INDEX idx_account_events_first_connect
+                    ON account_events(user_id) WHERE event_type='first_connect';
+                PRAGMA user_version=3;
+            """)
+        if version < 4:
+            # Старые значения teamN_id — идентификаторы сайта. Сохраняем их
+            # отдельно, если команда пока отсутствует в справочнике.
+            await conn.execute("DROP VIEW matches")
+            await conn.execute("DROP TRIGGER IF EXISTS upcoming_unique_across_tables")
+            await conn.execute("DROP TRIGGER IF EXISTS finished_unique_across_tables")
+            for table, played in (("upcoming_matches", 0), ("finished_matches", 1)):
+                await conn.execute(f"""CREATE TABLE {table}_v4 (
+                    id INTEGER PRIMARY KEY, chlhl_id INTEGER UNIQUE NOT NULL,
+                    division_id INTEGER NOT NULL REFERENCES divisions(id),
+                    team1_id INTEGER REFERENCES teams(chlhl_id),
+                    team2_id INTEGER REFERENCES teams(chlhl_id),
+                    team1_name TEXT NOT NULL, team2_name TEXT NOT NULL,
+                    date TEXT, time TEXT, stadium TEXT, address TEXT, score1 INTEGER, score2 INTEGER,
+                    is_played INTEGER NOT NULL DEFAULT {played} CHECK(is_played={played}),
+                    first_seen_at TEXT NOT NULL, updated_at TEXT NOT NULL, source_url TEXT,
+                    team1_source_id INTEGER, team2_source_id INTEGER
+                )""")
+                await conn.execute(f"""INSERT INTO {table}_v4
+                    SELECT m.id, m.chlhl_id, m.division_id,
+                        CASE WHEN t1.chlhl_id IS NOT NULL THEN m.team1_id END,
+                        CASE WHEN t2.chlhl_id IS NOT NULL THEN m.team2_id END,
+                        m.team1_name,m.team2_name,m.date,m.time,m.stadium,m.address,
+                        m.score1,m.score2,m.is_played,m.first_seen_at,m.updated_at,m.source_url,
+                        m.team1_id,m.team2_id FROM {table} m
+                        LEFT JOIN teams t1 ON t1.chlhl_id=m.team1_id
+                        LEFT JOIN teams t2 ON t2.chlhl_id=m.team2_id""")
+                await conn.execute(f"DROP TABLE {table}")
+                await conn.execute(f"ALTER TABLE {table}_v4 RENAME TO {table}")
+            await _execute_script(conn, """
+                CREATE VIEW matches AS SELECT * FROM upcoming_matches UNION ALL SELECT * FROM finished_matches;
+                CREATE TRIGGER upcoming_unique_across_tables BEFORE INSERT ON upcoming_matches
+                    WHEN EXISTS(SELECT 1 FROM finished_matches WHERE chlhl_id=NEW.chlhl_id)
+                    BEGIN SELECT RAISE(ABORT, 'match already finished'); END;
+                CREATE TRIGGER finished_unique_across_tables BEFORE INSERT ON finished_matches
+                    WHEN EXISTS(SELECT 1 FROM upcoming_matches WHERE chlhl_id=NEW.chlhl_id)
+                    BEGIN SELECT RAISE(ABORT, 'match already upcoming'); END;
+                PRAGMA user_version=4;
+            """)
+        if version < 5:
+            await _execute_script(conn, """
+                ALTER TABLE upcoming_matches ADD COLUMN status TEXT NOT NULL DEFAULT 'scheduled'
+                    CHECK(status IN ('scheduled','unknown'));
+                ALTER TABLE finished_matches ADD COLUMN status TEXT NOT NULL DEFAULT 'finished'
+                    CHECK(status='finished');
+                PRAGMA user_version=5;
+            """)
+        await conn.commit()
+
+    except BaseException:
+        await conn.rollback()
+        await conn.close()
+        raise
     return conn
 
 
@@ -208,28 +343,45 @@ async def save_teams(conn: aiosqlite.Connection, teams: list[dict]) -> None:
             "SELECT ?, id FROM teams WHERE chlhl_id = ?",
             (division_id, t["chlhl_id"]),
         )
+    for table in ("upcoming_matches", "finished_matches"):
+        await conn.execute(f"""UPDATE {table} SET
+            team1_id=COALESCE(team1_id,(SELECT chlhl_id FROM teams WHERE chlhl_id=team1_source_id)),
+            team2_id=COALESCE(team2_id,(SELECT chlhl_id FROM teams WHERE chlhl_id=team2_source_id))
+            WHERE team1_id IS NULL OR team2_id IS NULL""")
     await conn.commit()
 
 
 async def save_matches(conn: aiosqlite.Connection, matches: list[dict], *, successful_divisions=None, notify=False) -> list[dict]:
     """Сохраняет матчи и переходы между таблицами в одной транзакции."""
-    division_ids = {row["chlhl_id"]: row["id"] for row in
-                    await (await conn.execute("SELECT id, chlhl_id FROM divisions")).fetchall()}
     new_matches = []
     fields = ("team1_id", "team2_id", "team1_name", "team2_name", "date", "time", "stadium", "address", "score1", "score2")
     try:
         await conn.execute("BEGIN IMMEDIATE")
+        division_ids = {row["chlhl_id"]: row["id"] for row in
+                        await (await conn.execute("SELECT id, chlhl_id FROM divisions")).fetchall()}
         for m in matches:
             division_id = division_ids.get(m.get("division_chlhl_id"))
             if not m.get("chlhl_id") or division_id is None:
                 log.warning("Матч без идентификатора или дивизиона пропущен")
                 continue
             old = await (await conn.execute("SELECT * FROM matches WHERE chlhl_id=?", (m["chlhl_id"],))).fetchone()
-            played = bool(m.get("is_played")) or (bool(old["is_played"]) if old else False)
+            status = m.get("status")
+            if status not in (None, "scheduled", "finished", "unknown"):
+                raise ValueError(f"Неизвестный статус матча: {status!r}")
+            played = (True if status == "finished" else False if status == "scheduled"
+                      else bool(m.get("is_played")) or (bool(old["is_played"]) if old else False))
             target = "finished_matches" if played else "upcoming_matches"
             other = "upcoming_matches" if played else "finished_matches"
             now = utc_now()
             values = [m.get(k) if m.get(k) not in (None, "") else (old[k] if old else None) for k in fields]
+            if old and old["is_played"] and status == "scheduled":
+                values[8:10] = [None, None]
+            source_ids = [m.get(f"team{n}_id") or (old[f"team{n}_source_id"] if old else None)
+                          for n in (1, 2)]
+            for index, source_id in enumerate(source_ids):
+                known = source_id is not None and await (await conn.execute(
+                    "SELECT 1 FROM teams WHERE chlhl_id=?", (source_id,))).fetchone()
+                values[index] = source_id if known else None
             values[2] = values[2] or "Неизвестно"
             values[3] = values[3] or "Неизвестно"
             first = old["first_seen_at"] if old else now
@@ -244,7 +396,15 @@ async def save_matches(conn: aiosqlite.Connection, matches: list[dict], *, succe
                   date=excluded.date, time=excluded.time, stadium=excluded.stadium, address=excluded.address,
                   score1=excluded.score1, score2=excluded.score2, updated_at=excluded.updated_at""",
                 (m["chlhl_id"], division_id, *values, int(played), first, now))
-            if old is None and not played:
+            await conn.execute(f"UPDATE {target} SET source_url=? WHERE chlhl_id=?",
+                               (m.get("source_url") or f"https://chlhl.ru/match/{m['chlhl_id']}", m['chlhl_id']))
+            await conn.execute(f"UPDATE {target} SET team1_source_id=?, team2_source_id=? WHERE chlhl_id=?",
+                               (*source_ids, m["chlhl_id"]))
+            stored_status = ("finished" if played else
+                             old["status"] if status == "unknown" and old else
+                             status if status in ("scheduled", "unknown") else "scheduled")
+            await conn.execute(f"UPDATE {target} SET status=? WHERE chlhl_id=?", (stored_status, m["chlhl_id"]))
+            if old is None and not played and stored_status == "scheduled":
                 new_matches.append(m)
                 initialized = await (await conn.execute(
                     "SELECT 1 FROM sync_state WHERE division_id=?", (division_id,))).fetchone()
@@ -300,26 +460,29 @@ async def get_teams_by_division(conn: aiosqlite.Connection,
 async def get_upcoming_by_division(conn: aiosqlite.Connection,
                                    division_id: int) -> list:
     return await (await conn.execute(
-        """SELECT * FROM matches
-           WHERE division_id = ? AND is_played = 0
-           ORDER BY (NULLIF(date, '') IS NULL), date, (NULLIF(time, '') IS NULL), time, chlhl_id""", (division_id,))).fetchall()
+        """SELECT m.*, d.name AS division_name FROM matches m
+           JOIN divisions d ON d.id = m.division_id
+           WHERE m.division_id = ? AND m.is_played = 0 AND m.status = 'scheduled'
+           ORDER BY (NULLIF(m.date, '') IS NULL), m.date, (NULLIF(m.time, '') IS NULL), m.time, m.chlhl_id""", (division_id,))).fetchall()
 
 
 async def get_upcoming_by_team(conn: aiosqlite.Connection,
                                team_chlhl_id: int) -> list:
     """Предстоящие матчи команды (chlhl-идентификатор, и team1, и team2)."""
     return await (await conn.execute(
-        """SELECT * FROM matches
-           WHERE is_played = 0 AND (team1_id = ? OR team2_id = ?)
-           ORDER BY (NULLIF(date, '') IS NULL), date, (NULLIF(time, '') IS NULL), time, chlhl_id""", (team_chlhl_id, team_chlhl_id))).fetchall()
+        """SELECT m.*, d.name AS division_name FROM matches m
+           JOIN divisions d ON d.id = m.division_id
+           WHERE m.is_played = 0 AND m.status = 'scheduled' AND (m.team1_id = ? OR m.team2_id = ?)
+           ORDER BY (NULLIF(m.date, '') IS NULL), m.date, (NULLIF(m.time, '') IS NULL), m.time, m.chlhl_id""", (team_chlhl_id, team_chlhl_id))).fetchall()
 
 
 async def get_past_by_division(conn: aiosqlite.Connection,
                                division_id: int, limit: int = 20) -> list:
     return await (await conn.execute(
-        """SELECT * FROM matches
-           WHERE division_id = ? AND is_played = 1
-           ORDER BY (NULLIF(date, '') IS NULL), date DESC, (NULLIF(time, '') IS NULL), time DESC, chlhl_id LIMIT ?""",
+        """SELECT m.*, d.name AS division_name FROM matches m
+           JOIN divisions d ON d.id = m.division_id
+           WHERE m.division_id = ? AND m.is_played = 1
+           ORDER BY (NULLIF(m.date, '') IS NULL), m.date DESC, (NULLIF(m.time, '') IS NULL), m.time DESC, m.chlhl_id LIMIT ?""",
         (division_id, limit))).fetchall()
 
 
@@ -327,9 +490,10 @@ async def get_past_by_team(conn: aiosqlite.Connection,
                            team_chlhl_id: int, limit: int = 20) -> list:
     """Прошедшие матчи команды (chlhl-идентификатор), от новых к старым."""
     return await (await conn.execute(
-        """SELECT * FROM matches
-           WHERE is_played = 1 AND (team1_id = ? OR team2_id = ?)
-           ORDER BY (NULLIF(date, '') IS NULL), date DESC, (NULLIF(time, '') IS NULL), time DESC, chlhl_id LIMIT ?""",
+        """SELECT m.*, d.name AS division_name FROM matches m
+           JOIN divisions d ON d.id = m.division_id
+           WHERE m.is_played = 1 AND (m.team1_id = ? OR m.team2_id = ?)
+           ORDER BY (NULLIF(m.date, '') IS NULL), m.date DESC, (NULLIF(m.time, '') IS NULL), m.time DESC, m.chlhl_id LIMIT ?""",
         (team_chlhl_id, team_chlhl_id, limit))).fetchall()
 
 
@@ -357,6 +521,8 @@ async def toggle_subscription(conn: aiosqlite.Connection, user_id: int,
         log.warning("Подписка: цель %s/%s не найдена в БД", kind, chlhl_id)
         raise LookupError(f"{kind} {chlhl_id} not found")
 
+    await conn.execute("INSERT OR IGNORE INTO users(user_id) VALUES (?)", (user_id,))
+
     column = "division_id" if kind == "division" else "team_id"
     column_value = internal_id if kind == "division" else row["id"]
 
@@ -380,6 +546,33 @@ async def toggle_subscription(conn: aiosqlite.Connection, user_id: int,
         (user_id, event_type, kind, chlhl_id, name, created_at))
     await conn.commit()
     return subscribed
+
+
+async def set_subscription(conn: aiosqlite.Connection, user_id: int,
+                           kind: str, chlhl_id: int, subscribed: bool) -> bool:
+    """Идемпотентно задаёт состояние подписки и атомарно записывает событие."""
+    if kind not in ("division", "team"):
+        raise ValueError("Неизвестный тип подписки")
+    row = await (get_division_by_chlhl_id(conn, chlhl_id) if kind == "division"
+                 else get_team_by_chlhl_id(conn, chlhl_id))
+    if row is None:
+        raise LookupError(f"{kind} {chlhl_id} not found")
+    column = "division_id" if kind == "division" else "team_id"
+    try:
+        await conn.execute("INSERT OR IGNORE INTO users(user_id) VALUES (?)", (user_id,))
+        if subscribed:
+            cursor = await conn.execute(f"INSERT OR IGNORE INTO subscriptions(user_id, {column}) VALUES (?, ?)", (user_id, row['id']))
+        else:
+            cursor = await conn.execute(f"DELETE FROM subscriptions WHERE user_id=? AND {column}=?", (user_id, row['id']))
+        changed = cursor.rowcount > 0
+        if changed:
+            await conn.execute("""INSERT INTO account_events(user_id,event_type,target_type,target_id,target_name,created_at)
+                               VALUES (?,?,?,?,?,?)""", (user_id, 'subscribe' if subscribed else 'unsubscribe', kind, chlhl_id, row['name'], utc_now()))
+        await conn.commit()
+        return changed
+    except BaseException:
+        await conn.rollback()
+        raise
 
 
 async def get_user_subscriptions(conn: aiosqlite.Connection, user_id: int) -> list[dict]:
@@ -457,6 +650,7 @@ async def upsert_user(conn: aiosqlite.Connection, user_id: int,
              is_bot        = excluded.is_bot,
              is_premium    = excluded.is_premium,
              raw_json      = excluded.raw_json,
+             first_seen    = COALESCE(users.first_seen, excluded.first_seen),
              last_seen     = excluded.last_seen""",
         (user_id, username, first_name, last_name, language_code,
          int(is_bot), int(is_premium),
@@ -501,3 +695,55 @@ async def get_account_events(conn: aiosqlite.Connection, user_id: int) -> list:
     return await (await conn.execute(
         """SELECT * FROM account_events WHERE user_id = ?
            ORDER BY created_at, id""", (user_id,))).fetchall()
+
+
+async def count_matches_in_division(conn: aiosqlite.Connection, source_id: int) -> int:
+    row = await (await conn.execute(
+        'SELECT COUNT(*) FROM matches m JOIN divisions d ON d.id=m.division_id WHERE d.chlhl_id=?',
+        (source_id,))).fetchone()
+    return row[0]
+
+
+async def last_successful_sync(conn: aiosqlite.Connection) -> Optional[str]:
+    row = await (await conn.execute('SELECT MAX(last_success_at) FROM sync_state')).fetchone()
+    return row[0]
+
+
+async def pending_deliveries(conn: aiosqlite.Connection) -> list:
+    await conn.execute('''UPDATE notification_deliveries SET status='cancelled'
+        WHERE status='pending' AND EXISTS (SELECT 1 FROM finished_matches f
+        WHERE f.chlhl_id=notification_deliveries.match_source_id)''')
+    await conn.commit()
+    return await (await conn.execute('''
+        SELECT n.id AS delivery_id, n.user_id, m.*, d.name AS division_name,
+               d.chlhl_id AS division_chlhl_id
+        FROM notification_deliveries n
+        JOIN upcoming_matches m ON m.chlhl_id=n.match_source_id
+        JOIN divisions d ON d.id=m.division_id
+        WHERE n.status='pending' AND (n.next_attempt_at IS NULL OR n.next_attempt_at<=?)
+        ORDER BY n.id LIMIT 100''', (utc_now(),))).fetchall()
+
+
+async def finish_delivery(conn: aiosqlite.Connection, delivery_id: int, status: str) -> None:
+    if status not in ('sent', 'failed', 'cancelled'):
+        raise ValueError('Неизвестный статус доставки')
+    if status == 'sent':
+        await conn.execute("UPDATE notification_deliveries SET status=?, sent_at=?, attempts=attempts+1 WHERE id=?",
+                           (status, utc_now(), delivery_id))
+    elif status == 'failed':
+        await conn.execute('UPDATE notification_deliveries SET status=?, attempts=attempts+1 WHERE id=?',
+                           (status, delivery_id))
+    else:
+        await conn.execute('UPDATE notification_deliveries SET status=? WHERE id=?', (status, delivery_id))
+    await conn.commit()
+
+
+async def postpone_delivery(conn: aiosqlite.Connection, delivery_id: int,
+                            next_at: str, all_pending: bool = False) -> None:
+    await conn.execute('UPDATE notification_deliveries SET attempts=attempts+1, next_attempt_at=? WHERE id=?',
+                       (next_at, delivery_id))
+    if all_pending:
+        await conn.execute('''UPDATE notification_deliveries SET next_attempt_at=?
+            WHERE status='pending' AND (next_attempt_at IS NULL OR next_attempt_at<?)''',
+            (next_at, next_at))
+    await conn.commit()

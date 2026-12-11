@@ -15,6 +15,7 @@ from bot import (chunk_cards, esc, format_date_iso, format_match_card,
 
 def make_match_row(**kwargs):
     base = {"team1_name": "Урал", "team2_name": "Модерн Гласс",
+            "division_name": "Любитель-А",
             "date": "2026-12-05", "time": "20:15",
             "stadium": "Академия хоккея Трактор",
             "address": "Челябинск, ул. Академика Макеева, 39",
@@ -45,6 +46,7 @@ def test_parse_callback_unknown():
 def test_format_match_card_upcoming():
     card = format_match_card(make_match_row(), played=False)
     assert "<b>Урал – Модерн Гласс</b>" in card
+    assert "🏆 Любитель-А" in card
     assert "5 декабря, 20:15" in card
     assert "🏟 Академия хоккея Трактор" in card
     assert "📍 Челябинск, ул. Академика Макеева, 39" in card
@@ -53,14 +55,26 @@ def test_format_match_card_upcoming():
 def test_format_match_card_played():
     card = format_match_card(make_match_row(score1=5, score2=2), played=True)
     assert "— 5:2" in card
-    assert "20:15" not in card and "📍" not in card
+    assert "20:15" in card and "📍 Челябинск" in card
+    assert "🏆 Любитель-А" in card
     assert "5 декабря" in card
 
 
 def test_format_match_card_escapes_html():
-    card = format_match_card(make_match_row(team1_name="<b>Тег</b>"), played=False)
+    card = format_match_card(make_match_row(team1_name="<b>Тег</b>", division_name="<Лига>",
+                                           address="А & Б"), played=False)
     assert "<b>Тег</b>" not in card
     assert "&lt;b&gt;Тег&lt;/b&gt;" in card
+    assert "🏆 &lt;Лига&gt;" in card and "📍 А &amp; Б" in card
+
+
+def test_format_match_card_handles_unknown_fields_and_zero_score():
+    row = make_match_row(date=None, time=None, stadium=None, address=None,
+                         score1=0, score2=0)
+    card = format_match_card(row, played=True)
+    assert "— 0:0" in card
+    assert "📅 Уточняется, Уточняется" in card
+    assert "🏟 Уточняется" in card and "📍 Уточняется" in card
 
 
 def test_format_date_iso_non_iso_passthrough():
@@ -223,3 +237,148 @@ def test_run_with_placeholder_token_exits(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit):
         bot.run()
+
+
+def test_list_keyboard_pages_keep_items_reachable():
+    items = [(i, f'Команда {i}') for i in range(25)]
+    kb = list_kb('future_team', items, 'future_by_team', page=1, page_key='t:future_team_div:42')
+    buttons = [button for row in kb.inline_keyboard for button in row]
+    callbacks = {button.callback_data for button in buttons}
+    assert 'future_team_10' in callbacks and 'future_team_19' in callbacks
+    assert 'future_team_9' not in callbacks and 'future_team_20' not in callbacks
+    assert 'listpage:t:future_team_div:42:0' in callbacks
+    assert 'listpage:t:future_team_div:42:2' in callbacks
+
+
+def test_match_pages_preserves_long_text_and_html_entities():
+    import html
+    import re
+    long_name = ('<& 🏒>' * 1800) + 'КОНЕЦ'
+    cards = [format_match_card(make_match_row(team1_name=long_name), False)]
+    cards += [format_match_card(make_match_row(team1_name=f'Команда-{i}'), False) for i in range(12)]
+    pages = bot.match_pages(cards)
+    assert len(pages) > 3
+    assert all(0 < len(page) <= bot.CHUNK_LIMIT for page in pages)
+    assert all(len(page.encode('utf-16-le')) // 2 <= bot.CHUNK_LIMIT for page in pages)
+    decoded = ''.join(html.unescape(re.sub(r'</?b>', '', page)) for page in pages)
+    assert long_name in decoded
+    assert all(f'Команда-{i}' in decoded for i in range(12))
+    assert all(not re.search(r'&(?!amp;|lt;|gt;|quot;|#\d+;)', page) for page in pages)
+
+
+async def test_my_subscriptions_pagination_and_last_page_deletion(monkeypatch):
+    from types import SimpleNamespace
+    subscriptions = [{'kind': 'team', 'chlhl_id': i, 'name': f'Команда {i}'} for i in range(21)]
+    async def get_subs(conn, user_id):
+        return list(subscriptions)
+    async def set_sub(conn, user_id, kind, target, enabled):
+        before = len(subscriptions)
+        subscriptions[:] = [s for s in subscriptions if not (s['kind'] == kind and s['chlhl_id'] == target)]
+        return len(subscriptions) != before
+    monkeypatch.setattr(bot.db, 'get_user_subscriptions', get_subs)
+    monkeypatch.setattr(bot.db, 'set_subscription', set_sub)
+    monkeypatch.setattr(bot, 'db_conn', lambda: object())
+    class FakeMessage:
+        async def edit_text(self, text, **kwargs):
+            self.text, self.keyboard = text, kwargs['reply_markup']
+    class Callback:
+        def __init__(self):
+            self.from_user = SimpleNamespace(id=1)
+            self.message = FakeMessage()
+            self.answers = []
+        async def answer(self, text=None, **kwargs): self.answers.append(text)
+    callback = Callback()
+    await bot.render_subs_list(callback, 1)
+    buttons = [button for row in callback.message.keyboard.inline_keyboard for button in row]
+    data = {button.callback_data for button in buttons}
+    assert 'uns:t:10:1' in data and 'uns:t:19:1' in data
+    assert 'mysubs:0' in data and 'mysubs:2' in data
+    await bot.handle_unsub(callback, 'team', 20, page=2)
+    data = {button.callback_data for row in callback.message.keyboard.inline_keyboard for button in row}
+    assert 'uns:t:19:1' in data and 'mysubs:0' in data
+    assert callback.answers == ['Подписка отменена']
+    await bot.handle_unsub(callback, 'team', 20, page=2)
+    assert callback.answers[-1] == 'Подписка уже отменена'
+
+
+async def test_long_match_pages_are_reachable_in_display():
+    from types import SimpleNamespace
+    class Message:
+        async def edit_text(self, text, **kwargs):
+            self.text = text
+            self.keyboard = kwargs['reply_markup']
+    row = make_match_row(team1_name='🏒' * 5000 + 'финал')
+    message = Message()
+    callback = SimpleNamespace(message=message, data='future_div_123')
+    contents = []
+    page = 0
+    while True:
+        await bot.show_matches(callback, [row], False, 'future_by_div', page=page, origin='future_div_123')
+        contents.append(message.text)
+        buttons = [button.callback_data for line in message.keyboard.inline_keyboard for button in line]
+        assert 'future_by_div' in buttons and 'menu_main' in buttons
+        next_button = f'page:future_div_123:{page + 1}'
+        if next_button not in buttons:
+            break
+        page += 1
+    assert len(contents) > 1
+    assert '🏒' * 5000 + 'финал' in ''.join(contents)
+    assert all(len(content.encode('utf-16-le')) // 2 <= bot.CHUNK_LIMIT for content in contents)
+
+
+async def test_team_navigation_preserves_selected_division_across_pages(monkeypatch):
+    from types import SimpleNamespace
+    shown = []
+    async def get_team(conn, team_id): return {'division_chlhl_id': 999}
+    async def get_matches(conn, team_id): return []
+    async def show(callback, rows, played, back_to, page=0, origin=None):
+        shown.append((back_to, page, origin))
+    monkeypatch.setattr(bot, 'db_conn', lambda: object())
+    monkeypatch.setattr(bot.db, 'get_team_by_chlhl_id', get_team)
+    monkeypatch.setattr(bot.db, 'get_upcoming_by_team', get_matches)
+    monkeypatch.setattr(bot, 'show_matches', show)
+    class Callback:
+        data = 'future_team_123:d456'
+        message = SimpleNamespace()
+        async def answer(self, *args, **kwargs): pass
+    callback = Callback()
+    await bot.cb_future_team(callback)
+    assert shown[-1][0] == 'future_team_div_456'
+    callback.data = 'page:future_team_123:d456:1'
+    await bot.cb_match_page(callback)
+    assert shown[-1] == ('future_team_div_456', 1, 'future_team_123:d456')
+    kb = bot.list_kb('future_team', [(123, 'Команда')], 'future_by_team', division_context=456)
+    assert kb.inline_keyboard[0][0].callback_data == 'future_team_123:d456'
+
+
+async def test_subscription_team_keeps_original_division_context(monkeypatch):
+    from types import SimpleNamespace
+    shown = []
+    async def get_team(conn, team_id): return {'division_chlhl_id': 999}
+    async def set_sub(conn, user, kind, team, state): return True
+    async def render(callback, division_id, **kwargs): shown.append(division_id)
+    monkeypatch.setattr(bot, 'db_conn', lambda: object())
+    monkeypatch.setattr(bot.db, 'get_team_by_chlhl_id', get_team)
+    monkeypatch.setattr(bot.db, 'set_subscription', set_sub)
+    monkeypatch.setattr(bot, 'show_subs_teams', render)
+    class Callback:
+        data = 'set_team_123_1:d456'
+        from_user = SimpleNamespace(id=1)
+        async def answer(self, *args, **kwargs): pass
+    await bot.cb_set_subscription(Callback())
+    assert shown == [456]
+
+
+async def test_matches_show_loading_and_stale_status(monkeypatch):
+    from types import SimpleNamespace
+    class Message:
+        async def edit_text(self, text, **kwargs): self.text = text
+    message = Message()
+    callback = SimpleNamespace(message=message, data='future_div_1')
+    monkeypatch.setattr(bot, '_refresh_state', 'loading')
+    await bot.show_matches(callback, [], False, 'future_by_div')
+    assert 'Данные обновляются' in message.text
+    monkeypatch.setattr(bot, '_refresh_state', 'failed')
+    monkeypatch.setattr(bot, '_last_success', '2026-12-11T00:00:00+00:00')
+    await bot.show_matches(callback, [make_match_row()], False, 'future_by_div')
+    assert 'сохранённые данные' in message.text and '2026-12-11' in message.text

@@ -96,3 +96,72 @@ async def test_delivery_queue_rechecks_subscription(tmp_path, monkeypatch):
     row = await (await conn.execute('SELECT status FROM notification_deliveries')).fetchone()
     assert row['status'] == 'cancelled'
     await conn.close()
+
+
+async def test_message_and_notification_flow_without_network(tmp_path, monkeypatch):
+    import bot
+    from types import SimpleNamespace
+    path = tmp_path / 'flow.db'
+    conn = await db.connect(path)
+    bot.set_conn(conn)
+    await db.upsert_user(conn, 123, first_name='Пользователь')
+    await db.save_divisions(conn, [{'chlhl_id': 7, 'name': 'Лига', 'url': 'https://chlhl.ru/tournament/7'}])
+    await db.set_subscription(conn, 123, 'division', 7, True)
+    await db.save_matches(conn, [], successful_divisions={7})
+    match = {'chlhl_id': 1, 'division_chlhl_id': 7, 'team1_name': 'А', 'team2_name': 'Б', 'date': '2026-12-30', 'time': '19:00', 'is_played': False}
+    await db.save_matches(conn, [match], successful_divisions={7}, notify=True)
+    class FakeMessage:
+        text = None
+        async def edit_text(self, text, **kwargs): self.text = text
+    message = FakeMessage()
+    callback = SimpleNamespace(message=message, data='future_div_7')
+    division = await db.get_division_by_chlhl_id(conn, 7)
+    rows = await db.get_upcoming_by_division(conn, division['id'])
+    await bot.show_matches(callback, rows, False, 'future_by_div')
+    assert 'А' in message.text and 'Б' in message.text
+    original_connect = db.connect
+    async def open_test_db(): return await original_connect(path)
+    monkeypatch.setattr(db, 'connect', open_test_db)
+    class FakeBot:
+        sent = []
+        async def send_message(self, user_id, text, **kwargs): self.sent.append((user_id, text))
+    fake = FakeBot()
+    await bot.deliver_pending(fake)
+    await bot.deliver_pending(fake)
+    assert len(fake.sent) == 1 and fake.sent[0][0] == 123 and 'А' in fake.sent[0][1]
+    row = await (await conn.execute('SELECT status, attempts FROM notification_deliveries')).fetchone()
+    assert row['status'] == 'sent' and row['attempts'] == 1
+    await conn.close()
+    bot.set_conn(None)
+
+
+async def test_rate_limit_defers_all_pending_deliveries(tmp_path, monkeypatch):
+    import bot
+    from aiogram.exceptions import TelegramRetryAfter
+    path = tmp_path / 'rate-limit.db'
+    original_connect = db.connect
+    conn = await original_connect(path)
+    try:
+        await db.save_divisions(conn, [{'chlhl_id': 7, 'name': 'Лига', 'url': 'https://chlhl.ru/'}])
+        for user in (123, 456):
+            await db.set_subscription(conn, user, 'division', 7, True)
+        await db.save_matches(conn, [], successful_divisions={7})
+        await db.save_matches(conn, [{'chlhl_id': 1, 'division_chlhl_id': 7,
+            'team1_name': 'А', 'team2_name': 'Б', 'is_played': False}],
+            successful_divisions={7}, notify=True)
+        async def open_test_db(): return await original_connect(path)
+        monkeypatch.setattr(db, 'connect', open_test_db)
+        class LimitedBot:
+            calls = 0
+            async def send_message(self, *args, **kwargs):
+                self.calls += 1
+                raise TelegramRetryAfter(method=None, message='rate limited', retry_after=120)
+        client = LimitedBot()
+        await bot.deliver_pending(client)
+        await bot.deliver_pending(client)
+        rows = await (await conn.execute('SELECT status, attempts, next_attempt_at FROM notification_deliveries')).fetchall()
+        assert client.calls == 1 and len(rows) == 2
+        assert all(row['status'] == 'pending' and row['next_attempt_at'] for row in rows)
+        assert sorted(row['attempts'] for row in rows) == [0, 1]
+    finally:
+        await conn.close()
