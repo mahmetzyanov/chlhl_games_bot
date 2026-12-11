@@ -14,13 +14,20 @@ cursor.execute('''
 ''')
 conn.commit()
 
-# 3. Делаем запрос (например, выбираем всех, кто старше 18 лет)
+# 3. Добавляем тестовые данные
+cursor.executemany(
+    "INSERT INTO users (name, age) VALUES (?, ?)",
+    [("Иван", 25), ("Мария", 17), ("Пётр", 30)],
+)
+conn.commit()
+
+# 4. Делаем запрос (например, выбираем всех, кто старше 18 лет)
 cursor.execute("SELECT * FROM users WHERE age > ?", (18,))
 results = cursor.fetchall()
 
-# 4. Выводим результат
+# 5. Выводим результат
 for row in results:
     print(row)
 
-# 5. Закрываем соединение
+# 6. Закрываем соединение
 conn.close()
