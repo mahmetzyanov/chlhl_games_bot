@@ -165,3 +165,33 @@ async def test_rate_limit_defers_all_pending_deliveries(tmp_path, monkeypatch):
         assert sorted(row['attempts'] for row in rows) == [0, 1]
     finally:
         await conn.close()
+
+
+async def test_long_notification_is_delivered_without_losing_text(tmp_path, monkeypatch):
+    import bot
+    import html
+    import re
+    path = tmp_path / 'long-message.db'
+    original_connect = db.connect
+    conn = await original_connect(path)
+    try:
+        await db.save_divisions(conn, [{'chlhl_id': 7, 'name': 'Лига', 'url': 'https://chlhl.ru/'}])
+        await db.set_subscription(conn, 123, 'division', 7, True)
+        await db.save_matches(conn, [], successful_divisions={7})
+        name = '<&🏒>' * 1200 + 'конец'
+        await db.save_matches(conn, [{'chlhl_id': 1, 'division_chlhl_id': 7,
+            'team1_name': name, 'team2_name': 'Б', 'is_played': False}],
+            successful_divisions={7}, notify=True)
+        async def open_test_db(): return await original_connect(path)
+        monkeypatch.setattr(db, 'connect', open_test_db)
+        class FakeBot:
+            def __init__(self): self.parts = []
+            async def send_message(self, user_id, text, **kwargs): self.parts.append(text)
+        client = FakeBot()
+        await bot.deliver_pending(client)
+        assert len(client.parts) > 1
+        assert all(len(part.encode('utf-16-le')) // 2 <= bot.CHUNK_LIMIT for part in client.parts)
+        assert name in ''.join(html.unescape(re.sub(r'</?b>', '', part)) for part in client.parts)
+        assert (await (await conn.execute('SELECT status FROM notification_deliveries')).fetchone())[0] == 'sent'
+    finally:
+        await conn.close()

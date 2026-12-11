@@ -904,34 +904,6 @@ async def update_data(bot: Bot | None = None) -> None:
                 await conn.close()
 
 
-async def notify_new_matches(bot: Bot, conn, new_matches: list[dict]) -> None:
-    """Рассылает подписчикам уведомления о новых предстоящих матчах.
-
-    Получатели — подписчики дивизиона и обеих команд (дедупликация);
-    ошибки доставки не прерывают рассылку.
-    """
-    for m in new_matches:
-        users = await db.get_subscribers_for_match(
-            conn, m["division_chlhl_id"], m.get("team1_id"), m.get("team2_id"))
-        if not users:
-            continue
-        parts = [f"🆕 Новый матч: <b>{esc(m['team1_name'])} – {esc(m['team2_name'])}</b>"]
-        if m.get("date"):
-            day = format_date_iso(m["date"])
-            parts.append(day + (f", {esc(m['time'])}" if m.get("time") else ""))
-        if m.get("stadium"):
-            parts.append(f"🏟 {esc(m['stadium'])}")
-        if m.get("address"):
-            parts.append(f"📍 {esc(m['address'])}")
-        text = "\n".join(parts)
-        for user_id in sorted(users):
-            try:
-                await bot.send_message(user_id, text, parse_mode="HTML")
-            except Exception as exc:
-                log.warning("Не удалось доставить уведомление пользователю %s: %s",
-                            user_id, exc)
-            await asyncio.sleep(NOTIFY_THROTTLE)
-
 
 _delivery_lock = asyncio.Lock()
 
@@ -955,14 +927,17 @@ async def deliver_pending(bot: Bot) -> None:
                         f"📅 {esc(m['date'] or 'Уточняется')} {esc(m['time'] or 'Уточняется')}\n"
                         f"🏟 {esc(m['stadium'] or 'Уточняется')}\n📍 {esc(m['address'] or 'Уточняется')}")
                 rate_limited = False
+                failed = False
                 try:
                     for part in match_pages([text]):
                         await bot.send_message(m['user_id'], part, parse_mode='HTML')
                         await asyncio.sleep(NOTIFY_THROTTLE)
                 except (TelegramForbiddenError, TelegramBadRequest):
+                    failed = True
                     await db.finish_delivery(conn, m['delivery_id'], 'failed')
                 except Exception as exc:
                     from datetime import datetime, timedelta, timezone
+                    failed = True
                     rate_limited = isinstance(exc, TelegramRetryAfter)
                     delay = max(60, getattr(exc, 'retry_after', 60))
                     next_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec='seconds')
@@ -972,6 +947,8 @@ async def deliver_pending(bot: Bot) -> None:
                     await db.finish_delivery(conn, m['delivery_id'], 'sent')
                 if rate_limited:
                     break
+                if failed:
+                    await asyncio.sleep(NOTIFY_THROTTLE)
         finally:
             await conn.close()
 
